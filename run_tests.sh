@@ -1,0 +1,12 @@
+#!/bin/sh
+# Тесты ядра на текущей системе. Нужны gcc и g++.
+set -e
+cd "$(dirname "$0")"
+vterm=third_party/libvterm
+mkdir -p build/tests
+for source in "$vterm"/src/*.c; do
+    gcc -g -fsanitize=address,undefined -std=c99 -I$vterm/include -I$vterm/src -c "$source" -o "build/tests/$(basename "$source" .c).o"
+done
+g++ -g -std=c++17 -Wall -Wextra -fsanitize=address,undefined -I$vterm/include tests/test_core.cpp src/layout.cpp \
+    src/terminal_screen.cpp build/tests/*.o -o build/tests/test_core
+./build/tests/test_core
