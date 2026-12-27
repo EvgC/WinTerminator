@@ -18,9 +18,12 @@
 #include "session.h"
 #include "settings.h"
 #include "terminal_screen.h"
+#include "version.h"
 
 namespace {
 constexpr wchar_t kAppName[] = L"WinTerminator";
+constexpr wchar_t kVersion[] = L"" WT_VERSION_TEXT;
+constexpr const wchar_t* kPlatform = sizeof(void*) == 8 ? L"x64" : L"x86";
 constexpr size_t kScrollbackLines = 10000;
 constexpr int kDefaultFontPoints = 11, kMinFontPoints = 6, kMaxFontPoints = 32;
 constexpr int kWheelLines = 3;
@@ -255,7 +258,9 @@ void App::grid_size(const PaneRect& rect, int& rows, int& columns) const {
 // But lines read by "set /p" get into the same list, so a new cmd first reads the old commands
 // this way. They are only stored in a variable, never executed.
 std::wstring recall_command(size_t count, int limit) {
-    std::wstring command = L"cmd.exe /k \"doskey /listsize=" + std::to_wstring(limit);
+    // "# text" is a comment, like in bash: it is remembered but does nothing. The fixed word
+    // after rem is needed: "rem & command" would run the command.
+    std::wstring command = L"cmd.exe /k \"doskey #=rem # $*&doskey /listsize=" + std::to_wstring(limit);
     if (count)
         command += L"&(for /l %a in (1,1," + std::to_wstring(count) + L") do @set /p \"WT_LINE=\")&set \"WT_LINE=\"&cls";
     return command + L"\"";
@@ -495,7 +500,8 @@ void App::save_session() {
     session.active_id = active_id_;
     for (auto& [pane_id, pane] : panes_) {
         session.panes.push_back({pane_id, to_utf8(directory_of(*pane)),
-                                 pane->recalling ? pane->recalled_history : pane->screen->history_text(), {}});
+                                 pane->recalling ? pane->recalled_history
+                                                 : without_hidden_commands(pane->screen->history_text()), {}});
     }
     session.panes.front().commands = commands_;  // one list for all panes
     if (save_session_text(serialize_session(session))) session_dirty_ = false;
@@ -999,7 +1005,7 @@ void App::update_window_title() {
     Pane* pane = active();
     if (!pane) return;
     std::wstring title = pane->screen->title().empty() ? pane->fallback_title : to_wide(pane->screen->title());
-    title += std::wstring(L" - ") + kAppName;
+    title += std::wstring(L" - ") + kAppName + L" " + kVersion + L" " + kPlatform;
     if (zoomed_id_) title += L" [" + text_of(Text::kTitleZoomed, {std::to_string(panes_.size())}) + L"]";
     if (broadcast_) title += L" [" + text_of(Text::kTitleBroadcast) + L"]";
     SetWindowTextW(window_, title.c_str());

@@ -259,7 +259,18 @@ static void test_session() {
 
 static void test_commands() {
     CHECK(command_from_prompt("e:\\ST\\Work>python term_log.py COM4") == "python term_log.py COM4");
-    CHECK(command_from_prompt("C:\\>  dir > a.txt  ") == "dir > a.txt");
+    CHECK(command_from_prompt("C:\\>dir > a.txt  ") == "dir > a.txt");
+    CHECK(command_from_prompt("C:\\> login secret").empty());  // starts with a space: not saved
+    CHECK(without_hidden_commands("e:\\w> login secret\n ok\n\ne:\\w>dir x\na > b") == "e:\\w>\n ok\n\ne:\\w>dir x\na > b");
+    CHECK(without_hidden_commands("").empty() && without_hidden_commands("e:\\w> x\n") == "e:\\w>\n");
+    {
+        TerminalScreen narrow(4, 10, 100);  // a hidden command that takes two rows
+        feed(narrow, "e:\\w> login secret\r\nok");
+        CHECK(without_hidden_commands(narrow.history_text()) == "e:\\w>\nok");
+        TerminalScreen moved(4, 10, 100);  // the same, but the wrap is not marked
+        feed(moved, "e:\\w> logi\x1b[2;1Hn secret\r\nok");
+        CHECK(moved.history_text() == "e:\\w> login secret\nok");
+    }
     CHECK(command_from_prompt("e:\\Работа>echo привет") == "echo привет");
     for (const char* line : {"", "e:\\", "e:\\work>", "e:\\work>  ", "text e:\\>dir", "PS C:\\> dir", "c:/a>b", "e:\\a \"b\" >c"})
         CHECK(command_from_prompt(line).empty());

@@ -24,8 +24,12 @@ struct SavedSession {
 // Commands kept on disk. How many of them cmd gets is a setting, see recall_limit().
 constexpr size_t kMaxCommands = 10000;
 
-// Command from a line like "c:\work>command"; empty string if this is not a cmd prompt.
+// Command from a line like "c:\work>command"; empty string if this is not a cmd prompt
+// or the command starts with a space: like in bash, such commands are not saved.
 std::string command_from_prompt(const std::string& line);
+
+// Removes commands that start with a space from the pane text, the prompts stay.
+std::string without_hidden_commands(const std::string& text);
 
 // Adds a command; the same older command is removed.
 void add_command(std::vector<std::string>& commands, const std::string& command);

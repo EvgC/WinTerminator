@@ -50,19 +50,38 @@ private:
 };
 }  // namespace
 
-std::string command_from_prompt(const std::string& line) {
-    constexpr size_t kMaxCommandLength = 1000;
+// Position after ">" in a line like "c:\work>command", npos if this is not a cmd prompt.
+static size_t prompt_end(const std::string& line) {
     bool has_drive = line.size() > 3 && line[1] == ':' && line[2] == '\\' &&
                      ((line[0] >= 'a' && line[0] <= 'z') || (line[0] >= 'A' && line[0] <= 'Z'));
-    if (!has_drive) return {};
+    if (!has_drive) return std::string::npos;
     size_t end = line.find('>');
-    if (end == std::string::npos || line.find_first_of("<|\"*?/", 0) < end) return {};
-    size_t from = line.find_first_not_of(' ', end + 1);
-    if (from == std::string::npos) return {};
+    if (end == std::string::npos || line.find_first_of("<|\"*?/") < end) return std::string::npos;
+    return end + 1;
+}
+
+std::string command_from_prompt(const std::string& line) {
+    constexpr size_t kMaxCommandLength = 1000;
+    size_t from = prompt_end(line);
+    if (from == std::string::npos || from >= line.size() || line[from] == ' ') return {};
     std::string command = line.substr(from, line.find_last_not_of(' ') - from + 1);
     for (unsigned char symbol : command)
         if (symbol < 0x20 || symbol == 0x7F) return {};
     return command.size() <= kMaxCommandLength ? command : std::string();
+}
+
+std::string without_hidden_commands(const std::string& text) {
+    std::string output;
+    for (size_t position = 0; position <= text.size();) {
+        size_t end = std::min(text.find('\n', position), text.size());
+        std::string line = text.substr(position, end - position);
+        size_t command = prompt_end(line);
+        if (command < line.size() && line[command] == ' ') line.resize(command);
+        output += line;
+        if (end < text.size()) output += '\n';
+        position = end + 1;
+    }
+    return output;
 }
 
 void add_command(std::vector<std::string>& commands, const std::string& command) {

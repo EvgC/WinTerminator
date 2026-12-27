@@ -1,20 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 WinTerminator authors
+#include "../src/version.h"
+
 1 ICON "app.ico"
 1 24 "app.manifest"
 1 VERSIONINFO
-FILEVERSION 1,5,4,0
-PRODUCTVERSION 1,5,4,0
+FILEVERSION WT_VERSION_NUMBERS
+PRODUCTVERSION WT_VERSION_NUMBERS
 BEGIN
   BLOCK "StringFileInfo"
   BEGIN
     BLOCK "040904B0"
     BEGIN
       VALUE "FileDescription", "WinTerminator"
-      VALUE "FileVersion", "1.5.4"
+      VALUE "FileVersion", WT_VERSION_TEXT
       VALUE "LegalCopyright", "Copyright (C) 2026 WinTerminator authors. GPL-3.0-or-later"
       VALUE "ProductName", "WinTerminator"
-      VALUE "ProductVersion", "1.5.4"
+      VALUE "ProductVersion", WT_VERSION_TEXT
     END
   END
   BLOCK "VarFileInfo"

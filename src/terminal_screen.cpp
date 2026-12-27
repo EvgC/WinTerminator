@@ -339,8 +339,11 @@ std::string TerminalScreen::history_text() const {
         }
     }
     std::string output;
+    bool starts_line = true, is_prompt = false;
     for (int64_t line = first_line(); line <= last_line; line++) {
-        bool wrapped = line < last_line && is_continuation(line + 1);
+        if (starts_line) is_prompt = char_at(line, 1) == ':' && char_at(line, 2) == '\\';
+        bool wrapped = line < last_line && (is_continuation(line + 1) || (is_prompt && is_joined(line + 1)));
+        starts_line = !wrapped;
         append_line_text(line, 0, columns_ - 1, !wrapped, output);
         if (line < last_line && !wrapped) output += '\n';
     }
