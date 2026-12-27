@@ -1,0 +1,25 @@
+# WinTerminator translation. Save as <language code>.lang in UTF-8,
+# for example de.lang, in the "lang" folder next to WinTerminator.exe.
+# Translate the text after "=". Keep %1, %2, %3: they are replaced with values.
+
+language.name = English
+menu.copy = Copy
+menu.paste = Paste
+menu.split_top_bottom = Split top/bottom
+menu.split_left_right = Split left/right
+menu.zoom = Maximize pane
+menu.broadcast = Type in all panes
+menu.language = Language
+menu.language_auto = Same as Windows
+menu.session = Restore session at start
+menu.close = Close pane
+title.zoomed = maximized, panes: %1
+title.broadcast = TYPING IN ALL PANES
+pane.scrolled = %1 up
+pane.exited = The program exited with code %1. Enter - close the pane
+confirm.close = Open panes: %1. Close all?
+error.no_conpty = Windows 10 version 1809 or newer is required (ConPTY).
+error.pipe = Cannot create a pipe
+error.pseudoconsole = Cannot create a pseudoconsole
+error.start = Cannot start "%1"
+error.details = %1: error %2. %3

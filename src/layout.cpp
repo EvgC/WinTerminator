@@ -1,8 +1,12 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 WinTerminator authors
 #include "layout.h"
 
 #include <algorithm>
 #include <cmath>
 #include <functional>
+#include <set>
+#include <sstream>
 
 void Layout::set_metrics(int min_width, int min_height, int divider) {
     min_width_ = min_width;
@@ -35,7 +39,7 @@ void Layout::arrange_node(LayoutNode* node, const PaneRect& area) {
     int first_size = static_cast<int>(std::lround(available * node->ratio));
     int first_min = minimum(node->first.get(), node->kind);
     int second_min = minimum(node->second.get(), node->kind);
-    // Если места не хватает обеим, оставляем пропорцию: окно просто слишком мало.
+    // If both do not fit, keep the ratio: the window is simply too small.
     if (first_min + second_min <= available)
         first_size = std::clamp(first_size, first_min, available - second_min);
     PaneRect first_rect = area, second_rect = area;
@@ -85,7 +89,7 @@ int Layout::close(int pane_id) {
     }
     bool was_first = parent->first.get() == node;
     std::unique_ptr<LayoutNode> survivor = std::move(was_first ? parent->second : parent->first);
-    // Ближайший к закрытой панели лист уцелевшего поддерева.
+    // The leaf of the surviving subtree nearest to the closed pane.
     LayoutNode* focus = survivor.get();
     while (!focus->is_leaf()) focus = was_first ? focus->first.get() : focus->second.get();
     int focus_id = focus->pane_id;
@@ -109,6 +113,48 @@ std::vector<int> Layout::pane_ids() const {
     };
     visit(root_.get());
     return ids;
+}
+
+std::string Layout::serialize() const {
+    std::function<std::string(const LayoutNode*)> write = [&](const LayoutNode* node) -> std::string {
+        if (node->is_leaf()) return "P " + std::to_string(node->pane_id);
+        return std::string(node->kind == SplitKind::kLeftRight ? "H " : "V ") +
+               std::to_string(std::lround(node->ratio * 1000000)) + " " + write(node->first.get()) + " " +
+               write(node->second.get());
+    };
+    return root_ ? write(root_.get()) : std::string();
+}
+
+bool Layout::deserialize(const std::string& text) {
+    constexpr int kMaxDepth = 64;
+    std::istringstream input(text);
+    std::set<int> used_ids;
+    std::function<std::unique_ptr<LayoutNode>(int)> read = [&](int depth) -> std::unique_ptr<LayoutNode> {
+        std::string type;
+        long number = 0;
+        if (depth > kMaxDepth || !(input >> type >> number)) return nullptr;
+        auto node = std::make_unique<LayoutNode>();
+        if (type == "P") {
+            if (number <= 0 || number > 1000000000 || !used_ids.insert(static_cast<int>(number)).second) return nullptr;
+            node->pane_id = static_cast<int>(number);
+            return node;
+        }
+        if ((type != "H" && type != "V") || number < 0 || number > 1000000) return nullptr;
+        node->kind = type == "H" ? SplitKind::kLeftRight : SplitKind::kTopBottom;
+        node->ratio = number / 1000000.0;
+        auto first = read(depth + 1);
+        auto second = first ? read(depth + 1) : nullptr;
+        if (!second) return nullptr;
+        first->parent = second->parent = node.get();
+        node->first = std::move(first);
+        node->second = std::move(second);
+        return node;
+    };
+    std::unique_ptr<LayoutNode> loaded = read(0);
+    std::string rest;
+    if (!loaded || input >> rest) return false;
+    root_ = std::move(loaded);
+    return true;
 }
 
 PaneRect Layout::rect_of(int pane_id) const {
@@ -143,7 +189,7 @@ int Layout::neighbour(int pane_id, Direction direction) const {
             ? std::min(origin.bottom, other.bottom) - std::max(origin.top, other.top)
             : std::min(origin.right, other.right) - std::max(origin.left, other.left);
         if (overlap <= 0) continue;
-        // Расстояние от центра текущей панели до кандидата поперёк движения.
+        // Distance from the current pane center to the candidate, across the direction of movement.
         int offset = sideways
             ? std::max({0, other.top - center_y, center_y - other.bottom + 1})
             : std::max({0, other.left - center_x, center_x - other.right + 1});

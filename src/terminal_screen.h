@@ -1,4 +1,6 @@
-// Экран одной панели: libvterm, прокрутка, выделение, кодирование ввода. Без Windows API.
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 WinTerminator authors
+// Screen of one pane: libvterm, scrollback, selection, input encoding. No Windows API.
 #pragma once
 #include <cstdint>
 #include <deque>
@@ -6,9 +8,11 @@
 #include <string>
 #include <vector>
 
+// The Windows SDK (rpcndr.h) defines "small" as char, and vterm.h has a field with this name.
+#undef small
 #include "vterm.h"
 
-constexpr uint32_t kDefaultColor = 0xFF000000;  // "цвет по умолчанию", иначе 0x00BBGGRR
+constexpr uint32_t kDefaultColor = 0xFF000000;  // "default color" marker, otherwise 0x00BBGGRR
 
 enum CellFlags : uint8_t {
     kCellBold = 1, kCellItalic = 2, kCellUnderline = 4, kCellStrike = 8,
@@ -16,15 +20,15 @@ enum CellFlags : uint8_t {
 };
 
 struct Cell {
-    uint32_t chars[3] = {0, 0, 0};  // базовый символ и до двух комбинируемых
+    uint32_t chars[3] = {0, 0, 0};  // base character and up to two combining ones
     uint32_t foreground = kDefaultColor;
     uint32_t background = kDefaultColor;
-    uint8_t width = 1;              // 0 = правая половина широкого символа
+    uint8_t width = 1;              // 0 = right half of a wide character
     uint8_t flags = 0;
 };
 
 struct TextPosition {
-    int64_t line = 0;  // сквозной номер строки с начала сеанса
+    int64_t line = 0;  // line number counted from the start of the session
     int column = 0;
     bool operator<(const TextPosition& other) const {
         return line != other.line ? line < other.line : column < other.column;
@@ -41,7 +45,7 @@ public:
     TerminalScreen(const TerminalScreen&) = delete;
     TerminalScreen& operator=(const TerminalScreen&) = delete;
 
-    std::function<void(const char*, size_t)> on_send;  // байты для программы в панели
+    std::function<void(const char*, size_t)> on_send;  // bytes for the program in the pane
     std::function<void()> on_bell;
 
     void feed(const char* bytes, size_t length);
@@ -49,7 +53,7 @@ public:
     int rows() const { return rows_; }
     int columns() const { return columns_; }
 
-    // Прокрутка. offset = на сколько строк вид поднят над низом.
+    // Scrolling. offset = how many lines the view is above the bottom.
     int scroll_offset() const { return scroll_offset_; }
     int scrollback_size() const { return static_cast<int>(scrollback_.size()); }
     void scroll_by(int lines_up);
@@ -58,19 +62,31 @@ public:
     int64_t first_line() const { return evicted_; }
     int64_t live_top() const { return evicted_ + static_cast<int64_t>(scrollback_.size()); }
     int64_t view_top() const { return live_top() - scroll_offset_; }
-    // Всегда возвращает ровно columns() ячеек.
+    // Always returns exactly columns() cells.
     void read_line(int64_t line, std::vector<Cell>& cells) const;
 
-    // Выделение: обе границы включительно.
+    // Selection: both ends are inclusive.
     void select(TextPosition anchor, TextPosition head);
     void select_word(TextPosition position);
     void select_line(int64_t line);
     void clear_selection() { has_selection_ = false; }
     bool has_selection() const { return has_selection_; }
     bool is_selected(TextPosition position) const;
-    std::string selected_text() const;  // UTF-8, строки через \n
+    std::string selected_text() const;  // UTF-8, lines separated by \n
 
-    // Ввод.
+    // Text of the whole pane for saving, UTF-8. In the alternate screen only the scrollback is taken.
+    std::string history_text() const;
+    // Puts saved text into the scrollback and leaves the screen empty. Call before the program starts.
+    void restore_history(const std::string& text);
+    // While frozen, output changes the screen but not the scrollback.
+    void freeze_scrollback(bool frozen) { scrollback_frozen_ = frozen; }
+
+    // Lines like "c:\work>command" that the cursor has left since the last call, wrapped rows joined.
+    std::vector<std::string> take_prompt_lines();
+    // Forgets the lines above the cursor.
+    void skip_prompt_lines() { prompt_scan_line_ = cursor_line_start(); }
+
+    // Input.
     void send_key(VTermKey key, VTermModifier modifiers);
     void send_char(uint32_t code_point, bool alt);
     void send_raw(const char* bytes, size_t length);
@@ -94,6 +110,9 @@ private:
     static Cell convert(const VTermScreenCell& source);
     static uint32_t convert_color(const VTermScreen* screen, VTermColor color);
     bool is_continuation(int64_t line) const;
+    bool is_joined(int64_t line) const;
+    int64_t cursor_line_start() const;
+    uint32_t char_at(int64_t line, int column) const;
     void append_line_text(int64_t line, int from, int to, bool trim, std::string& output) const;
 
     static int handle_push_line(int columns, const VTermScreenCell* cells, bool continuation, void* user);
@@ -110,6 +129,8 @@ private:
     std::deque<ScrollbackLine> scrollback_;
     int64_t evicted_ = 0;
     int scroll_offset_ = 0;
+    bool scrollback_frozen_ = false;
+    int64_t prompt_scan_line_ = 0;
     bool has_selection_ = false;
     TextPosition selection_start_, selection_end_;
     std::string title_, title_buffer_;

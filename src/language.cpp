@@ -1,0 +1,153 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 WinTerminator authors
+#include "language.h"
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+
+namespace {
+constexpr size_t kTextCount = static_cast<size_t>(Text::kCount);
+constexpr char kNameKey[] = "language.name";
+
+struct Entry {
+    const char* key;
+    const char* english;
+    const char* russian;
+};
+
+// Same order as enum Text.
+const Entry kEntries[] = {
+    {"menu.copy", "Copy", "Копировать"},
+    {"menu.paste", "Paste", "Вставить"},
+    {"menu.split_top_bottom", "Split top/bottom", "Разделить сверху/снизу"},
+    {"menu.split_left_right", "Split left/right", "Разделить слева/справа"},
+    {"menu.zoom", "Maximize pane", "Развернуть панель"},
+    {"menu.broadcast", "Type in all panes", "Ввод во все панели"},
+    {"menu.language", "Language", "Язык (Language)"},
+    {"menu.language_auto", "Same as Windows", "Как в Windows"},
+    {"menu.session", "Restore session at start", "Восстанавливать сеанс"},
+    {"menu.close", "Close pane", "Закрыть панель"},
+    {"title.zoomed", "maximized, panes: %1", "развёрнуто, панелей: %1"},
+    {"title.broadcast", "TYPING IN ALL PANES", "ВВОД ВО ВСЕ ПАНЕЛИ"},
+    {"pane.scrolled", "%1 up", "выше на %1"},
+    {"pane.exited", "The program exited with code %1. Enter - close the pane",
+     "Программа завершилась с кодом %1. Enter - закрыть панель"},
+    {"confirm.close", "Open panes: %1. Close all?", "Открыто панелей: %1. Закрыть все?"},
+    {"error.no_conpty", "Windows 10 version 1809 or newer is required (ConPTY).",
+     "Нужна Windows 10 версии 1809 или новее (ConPTY)."},
+    {"error.pipe", "Cannot create a pipe", "Не удалось создать канал"},
+    {"error.pseudoconsole", "Cannot create a pseudoconsole", "Не удалось создать псевдоконсоль"},
+    {"error.start", "Cannot start \"%1\"", "Не удалось запустить \"%1\""},
+    {"error.details", "%1: error %2. %3", "%1: ошибка %2. %3"},
+};
+static_assert(sizeof(kEntries) / sizeof(kEntries[0]) == kTextCount, "kEntries must match enum Text");
+
+struct Language {
+    LanguageInfo info;
+    std::array<std::string, kTextCount> texts;  // empty = use English
+};
+
+std::vector<Language>& languages() {
+    static std::vector<Language> list = [] {
+        std::vector<Language> built_in(2);
+        built_in[0].info = {"en", "English"};
+        built_in[1].info = {"ru", "Русский"};
+        for (size_t i = 0; i < kTextCount; i++) {
+            built_in[0].texts[i] = kEntries[i].english;
+            built_in[1].texts[i] = kEntries[i].russian;
+        }
+        return built_in;
+    }();
+    return list;
+}
+
+size_t selected_index = 0;
+
+std::string trimmed(const std::string& text) {
+    size_t from = text.find_first_not_of(" \t\r");
+    if (from == std::string::npos) return {};
+    return text.substr(from, text.find_last_not_of(" \t\r") - from + 1);
+}
+
+bool is_valid_code(const std::string& code) {
+    return !code.empty() && code.size() <= 16 && std::all_of(code.begin(), code.end(), [](unsigned char symbol) {
+        return (symbol >= 'a' && symbol <= 'z') || (symbol >= '0' && symbol <= '9') || symbol == '-' || symbol == '_';
+    });
+}
+}  // namespace
+
+bool add_language(const std::string& code, const std::string& file_text) {
+    if (!is_valid_code(code)) return false;
+    Language language;
+    language.info = {code, code};
+    bool has_texts = false;
+    size_t position = file_text.compare(0, 3, "\xEF\xBB\xBF") == 0 ? 3 : 0;  // skip BOM
+    while (position < file_text.size()) {
+        size_t end = std::min(file_text.find('\n', position), file_text.size());
+        std::string line = trimmed(file_text.substr(position, end - position));
+        position = end + 1;
+        size_t separator = line.find('=');
+        if (line.empty() || line[0] == '#' || separator == std::string::npos) continue;
+        std::string key = trimmed(line.substr(0, separator));
+        std::string text = trimmed(line.substr(separator + 1));
+        // Texts go to menus and to the terminal screen: no control characters.
+        text.erase(std::remove_if(text.begin(), text.end(), [](unsigned char symbol) {
+            return symbol < 0x20 || symbol == 0x7F;
+        }), text.end());
+        if (text.empty()) continue;
+        if (key == kNameKey) language.info.name = text;
+        for (size_t i = 0; i < kTextCount; i++) {
+            if (key != kEntries[i].key) continue;
+            language.texts[i] = text;
+            has_texts = true;
+        }
+    }
+    if (!has_texts) return false;
+    for (Language& existing : languages()) {
+        if (existing.info.code != code) continue;
+        existing = language;
+        return true;
+    }
+    languages().push_back(language);
+    return true;
+}
+
+std::vector<LanguageInfo> available_languages() {
+    std::vector<LanguageInfo> list;
+    for (const Language& language : languages()) list.push_back(language.info);
+    return list;
+}
+
+bool select_language(const std::string& code) {
+    selected_index = 0;
+    for (size_t i = 0; i < languages().size(); i++) {
+        if (languages()[i].info.code != code) continue;
+        selected_index = i;
+        return true;
+    }
+    return false;
+}
+
+std::string translate(Text text, std::initializer_list<std::string> values) {
+    size_t index = static_cast<size_t>(text);
+    std::string source = languages()[selected_index].texts[index];
+    if (source.empty()) source = kEntries[index].english;
+    std::string output;
+    for (size_t i = 0; i < source.size(); i++) {
+        bool is_value = source[i] == '%' && i + 1 < source.size() && source[i + 1] >= '1' && source[i + 1] <= '9';
+        if (!is_value) {
+            output += source[i];
+            continue;
+        }
+        size_t number = static_cast<size_t>(source[++i] - '1');
+        if (number < values.size()) output += values.begin()[number];
+    }
+    return output;
+}
+
+std::string english_template() {
+    std::string output = std::string(kNameKey) + " = English\n";
+    for (const Entry& entry : kEntries) output += std::string(entry.key) + " = " + entry.english + "\n";
+    return output;
+}

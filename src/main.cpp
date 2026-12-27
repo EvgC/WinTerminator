@@ -1,4 +1,6 @@
-// WinTerminator: окно, панели, клавиши и мышь.
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 WinTerminator authors
+// WinTerminator: window, panes, keys and mouse.
 #include <windows.h>
 #include <windowsx.h>
 
@@ -7,10 +9,14 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "conpty_session.h"
+#include "language.h"
 #include "layout.h"
 #include "renderer.h"
+#include "session.h"
+#include "settings.h"
 #include "terminal_screen.h"
 
 namespace {
@@ -19,7 +25,12 @@ constexpr size_t kScrollbackLines = 10000;
 constexpr int kDefaultFontPoints = 11, kMinFontPoints = 6, kMaxFontPoints = 32;
 constexpr int kWheelLines = 3;
 constexpr UINT_PTR kSelectionTimer = 1;
-constexpr ULONGLONG kQuickExitMs = 2000;  // быстрый выход с ошибкой: панель не закрываем
+constexpr UINT_PTR kSessionTimer = 2;
+constexpr UINT kSessionSaveMs = 30000;
+constexpr UINT_PTR kRecallTimer = 3;
+constexpr UINT kRecallCheckMs = 300;
+constexpr ULONGLONG kRecallLimitMs = 60000;
+constexpr ULONGLONG kQuickExitMs = 2000;  // quick exit with an error: keep the pane open
 constexpr ULONGLONG kFrameMs = 16;
 
 struct Pane {
@@ -28,13 +39,20 @@ struct Pane {
     std::unique_ptr<TerminalScreen> screen;
     std::unique_ptr<ConPtySession> session;
     std::wstring fallback_title;
+    std::wstring directory;  // last known directory of the program
+    bool reports_directory = false;  // the program shows its directory in the title
     ULONGLONG start_time = 0;
-    bool finished = false;  // программа завершилась, панель ждёт Enter
+    // While cmd is given its old commands: nothing is drawn or recorded.
+    bool recalling = false;
+    ULONGLONG prompt_seen = 0;
+    std::string recalled_history;
+    bool finished = false;  // the program has exited, the pane waits for Enter
     bool dirty = true;
 };
 
 enum MenuCommand : UINT {
-    kMenuCopy = 1, kMenuPaste, kMenuSplitTopBottom, kMenuSplitLeftRight, kMenuZoom, kMenuBroadcast, kMenuClose,
+    kMenuCopy = 1, kMenuPaste, kMenuSplitTopBottom, kMenuSplitLeftRight, kMenuZoom, kMenuBroadcast, kMenuClose, kMenuSession,
+    kMenuLanguageAuto = 100, kMenuLanguageFirst,  // followed by one id per language
 };
 
 class App {
@@ -48,11 +66,15 @@ private:
     static LRESULT CALLBACK window_procedure(HWND window, UINT message, WPARAM wide, LPARAM low);
     LRESULT handle(UINT message, WPARAM wide, LPARAM low);
 
-    // Панели.
+    // Panes.
     Pane* find(int pane_id);
     Pane* active() { return find(active_id_); }
-    bool open_pane(int pane_id, const PaneRect& rect);
+    bool open_pane(int pane_id, const PaneRect& rect, const std::wstring& directory, const std::string& history);
+    bool is_plain_cmd() const { return command_ == L"cmd.exe" || command_ == L"cmd"; }
+    void finish_recalls();
     void split(SplitKind kind);
+    void read_directory_from_title(Pane& pane);
+    std::wstring directory_of(Pane& pane);
     void close_pane(int pane_id);
     void set_active(int pane_id);
     void toggle_zoom();
@@ -61,7 +83,12 @@ private:
     void grid_size(const PaneRect& rect, int& rows, int& columns) const;
     void for_input_targets(const std::function<void(Pane&)>& action);
 
-    // Ввод.
+    // Session.
+    bool restore_session(int show);
+    void save_session();
+    void release_session();
+
+    // Input.
     bool key_down(const MSG& message);
     bool application_key(WPARAM key, bool control, bool shift, bool alt);
     void send_key(VTermKey key, VTermModifier modifiers);
@@ -69,9 +96,13 @@ private:
     void before_input(Pane& pane);
     void copy();
     void paste();
+    void paste_text(const std::u32string& text);
+    void remember_selection(const Pane& pane);
+    void middle_click(int x_pos, int y_pos);
+    void right_click(int x_pos, int y_pos);
     void change_font(int points);
 
-    // Мышь.
+    // Mouse.
     void mouse_down(int x_pos, int y_pos, bool double_click);
     void mouse_move(int x_pos, int y_pos);
     void mouse_up(int x_pos, int y_pos);
@@ -79,10 +110,11 @@ private:
     void extend_selection(int x_pos, int y_pos);
     void drag_scrollbar(int y_pos);
     void show_menu(int x_pos, int y_pos);
+    void choose_language(const std::string& code);
     TextPosition text_position(const Pane& pane, int x_pos, int y_pos) const;
     bool forward_mouse(Pane& pane, int x_pos, int y_pos, int button, bool pressed);
 
-    // Вывод и отрисовка.
+    // Output and drawing.
     void receive_output(int pane_id);
     void program_exited(int pane_id, DWORD exit_code);
     void paint();
@@ -94,6 +126,9 @@ private:
 
     HWND window_ = nullptr;
     std::wstring command_;
+    HANDLE session_owner_ = nullptr;  // set in the only window that saves the session
+    bool session_dirty_ = false;
+    std::vector<std::string> commands_;  // typed in cmd in all panes, the newest is last
     Layout layout_;
     Renderer renderer_;
     std::map<int, std::unique_ptr<Pane>> panes_;
@@ -109,6 +144,8 @@ private:
     TextPosition selection_anchor_;
     bool selection_started_ = false;
     int wheel_remainder_ = 0;
+    // Last selected text, like PRIMARY on Linux: stays when another program changes the clipboard.
+    std::u32string primary_;
 
     HDC buffer_context_ = nullptr;
     HBITMAP buffer_bitmap_ = nullptr;
@@ -117,6 +154,32 @@ private:
     bool frame_dirty_ = true;
     ULONGLONG last_paint_ = 0;
 };
+
+std::wstring text_of(Text text, std::initializer_list<std::string> values = {}) {
+    return to_wide(translate(text, values));
+}
+
+bool directory_exists(const std::wstring& path) {
+    DWORD attributes = path.empty() ? INVALID_FILE_ATTRIBUTES : GetFileAttributesW(path.c_str());
+    return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+// Makes cmd put its directory into the title before every prompt. This is how the terminal
+// learns the directory for new panes and for the session. Programs in panes inherit the variable.
+void set_directory_prompt() {
+    const std::wstring report = L"$E]0;$P\x07";
+    wchar_t current[1024] = {};
+    DWORD length = GetEnvironmentVariableW(L"PROMPT", current, 1024);
+    if (length >= 1024) return;
+    std::wstring prompt = length ? current : L"$P$G";
+    if (prompt.compare(0, report.size(), report) != 0) SetEnvironmentVariableW(L"PROMPT", (report + prompt).c_str());
+}
+
+// Icon from the exe in the exact size, so that Windows does not have to scale it.
+HICON load_icon(int width_metric, int height_metric) {
+    return static_cast<HICON>(LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1), IMAGE_ICON,
+                                         GetSystemMetrics(width_metric), GetSystemMetrics(height_metric), LR_SHARED));
+}
 
 bool pressed(int key) { return GetKeyState(key) < 0; }
 
@@ -159,7 +222,23 @@ bool arrow_direction(WPARAM key, Direction& direction) {
     }
 }
 
-// ---------------------------------------------------------------- Панели
+// UTF-16 to Unicode code points, up to a zero or limit.
+std::u32string to_code_points(const wchar_t* source, size_t limit) {
+    std::u32string text;
+    for (size_t i = 0; i < limit && source[i]; i++) {
+        uint32_t unit = source[i];
+        if (unit >= 0xD800 && unit < 0xDC00 && i + 1 < limit && source[i + 1] >= 0xDC00 && source[i + 1] < 0xE000) {
+            unit = 0x10000 + ((unit - 0xD800) << 10) + (source[i + 1] - 0xDC00u);
+            i++;
+        } else if (unit >= 0xD800 && unit < 0xE000) {
+            unit = 0xFFFD;
+        }
+        text += static_cast<char32_t>(unit);
+    }
+    return text;
+}
+
+// ---------------------------------------------------------------- Panes
 
 Pane* App::find(int pane_id) {
     auto found = panes_.find(pane_id);
@@ -172,26 +251,92 @@ void App::grid_size(const PaneRect& rect, int& rows, int& columns) const {
     columns = std::clamp(grid.width() / renderer_.cell_width(), 2, 1000);
 }
 
-bool App::open_pane(int pane_id, const PaneRect& rect) {
+// The Up key in cmd uses a list that lives in the console and cannot be loaded from outside.
+// But lines read by "set /p" get into the same list, so a new cmd first reads the old commands
+// this way. They are only stored in a variable, never executed.
+std::wstring recall_command(size_t count, int limit) {
+    std::wstring command = L"cmd.exe /k \"doskey /listsize=" + std::to_wstring(limit);
+    if (count)
+        command += L"&(for /l %a in (1,1," + std::to_wstring(count) + L") do @set /p \"WT_LINE=\")&set \"WT_LINE=\"&cls";
+    return command + L"\"";
+}
+
+bool App::open_pane(int pane_id, const PaneRect& rect, const std::wstring& directory, const std::string& history) {
     auto pane = std::make_unique<Pane>();
     pane->id = pane_id;
     pane->rect = rect;
     pane->fallback_title = command_;
     pane->start_time = GetTickCount64();
+    pane->directory = directory;
     int rows, columns;
     grid_size(rect, rows, columns);
     pane->screen = std::make_unique<TerminalScreen>(rows, columns, kScrollbackLines);
+    pane->screen->restore_history(history);
     pane->session = std::make_unique<ConPtySession>();
     ConPtySession* session = pane->session.get();
     pane->screen->on_send = [session](const char* bytes, size_t length) { session->write(bytes, length); };
     pane->screen->on_bell = [] { MessageBeep(MB_OK); };
     std::wstring error;
-    if (!session->start(command_, rows, columns, window_, pane_id, error)) {
+    // Every new pane knows the commands of all the others, like a new shell in Linux.
+    int limit = recall_limit();
+    size_t count = std::min(commands_.size(), static_cast<size_t>(limit));
+    bool recall = is_plain_cmd() && count > 0;
+    if (!session->start(is_plain_cmd() ? recall_command(count, limit) : command_, directory, rows, columns, window_, pane_id, error)) {
         MessageBoxW(window_, error.c_str(), kAppName, MB_ICONERROR);
         return false;
     }
+    if (recall) {
+        std::string lines;
+        for (size_t i = commands_.size() - count; i < commands_.size(); i++) lines += commands_[i] + "\r";
+        session->write(lines.data(), lines.size());
+        pane->recalling = true;
+        pane->recalled_history = history;
+        pane->screen->freeze_scrollback(true);
+        SetTimer(window_, kRecallTimer, kRecallCheckMs, nullptr);
+    }
+    pane->screen->skip_prompt_lines();
     panes_[pane_id] = std::move(pane);
     return true;
+}
+
+// cmd reports its directory with the first prompt. Wait a little more for the rest of the output.
+void App::finish_recalls() {
+    bool waiting = false;
+    ULONGLONG now = GetTickCount64();
+    for (auto& [pane_id, pane] : panes_) {
+        if (!pane->recalling) continue;
+        bool ready = pane->prompt_seen && now - pane->prompt_seen >= kRecallCheckMs;
+        if (!ready && now - pane->start_time < kRecallLimitMs) {
+            waiting = true;
+            continue;
+        }
+        pane->recalling = false;
+        pane->recalled_history.clear();
+        pane->screen->freeze_scrollback(false);
+        pane->screen->skip_prompt_lines();
+        repaint(*pane);
+    }
+    if (!waiting) KillTimer(window_, kRecallTimer);
+}
+
+void App::read_directory_from_title(Pane& pane) {
+    for (const std::string& candidate : directory_candidates(pane.screen->title())) {
+        std::wstring directory = to_wide(candidate);
+        if (!directory_exists(directory)) continue;
+        pane.directory = directory;
+        pane.reports_directory = true;
+        if (!pane.prompt_seen) pane.prompt_seen = GetTickCount64();
+        return;
+    }
+}
+
+// Last known directory. Asks the process only if the title has never shown it.
+std::wstring App::directory_of(Pane& pane) {
+    if (!pane.reports_directory) {
+        std::wstring directory = pane.session->current_directory();
+        if (!directory.empty()) pane.directory = directory;
+    }
+    return pane.directory;
 }
 
 void App::split(SplitKind kind) {
@@ -199,11 +344,11 @@ void App::split(SplitKind kind) {
     int new_id = next_id_++;
     int source_id = active_id_;
     if (!layout_.split(source_id, kind, new_id)) {
-        MessageBeep(MB_ICONWARNING);  // панель слишком мала
+        MessageBeep(MB_ICONWARNING);  // the pane is too small
         return;
     }
-    // Новой панели сразу даём окончательный размер.
-    if (!open_pane(new_id, layout_.rect_of(new_id))) {
+    // Give the new pane its final size and the directory of the pane being split.
+    if (!open_pane(new_id, layout_.rect_of(new_id), directory_of(*find(source_id)), "")) {
         layout_.close(new_id);
         relayout();
         return;
@@ -214,11 +359,12 @@ void App::split(SplitKind kind) {
 
 void App::close_pane(int pane_id) {
     if (!find(pane_id)) return;
-    if (drag_ != Drag::kNone) {  // узлы раскладки могут исчезнуть
+    if (drag_ != Drag::kNone) {  // layout nodes may disappear
         drag_ = Drag::kNone;
         drag_node_ = nullptr;
         ReleaseCapture();
     }
+    if (panes_.size() == 1) save_session();  // the last pane: the window is about to close
     int next_focus = layout_.close(pane_id);
     panes_.erase(pane_id);
     if (panes_.empty()) {
@@ -242,6 +388,7 @@ void App::set_active(int pane_id) {
         repaint(*previous);
     }
     active_id_ = pane_id;
+    session_dirty_ = true;
     high_surrogate_ = 0;
     if (focused_) active()->screen->focus_changed(true);
     repaint(*active());
@@ -263,13 +410,14 @@ void App::set_broadcast(bool enabled) {
 void App::relayout() {
     RECT client;
     GetClientRect(window_, &client);
-    if (client.right <= 0 || client.bottom <= 0) return;  // окно свёрнуто
+    if (client.right <= 0 || client.bottom <= 0) return;  // the window is minimized
     PaneRect area = {0, 0, static_cast<int>(client.right), static_cast<int>(client.bottom)};
     layout_.set_metrics(renderer_.scaled(13) + 10 * renderer_.cell_width(),
                         renderer_.title_height() + 2 * renderer_.cell_height(), renderer_.scaled(4));
     layout_.arrange(area);
+    session_dirty_ = true;
     for (auto& [pane_id, pane] : panes_) {
-        if (zoomed_id_ && pane_id != zoomed_id_) continue;  // скрытые панели размер не меняют
+        if (zoomed_id_ && pane_id != zoomed_id_) continue;  // hidden panes keep their size
         pane->rect = zoomed_id_ ? area : layout_.rect_of(pane_id);
         int rows, columns;
         grid_size(pane->rect, rows, columns);
@@ -289,7 +437,77 @@ void App::for_input_targets(const std::function<void(Pane&)>& action) {
     for (auto& [pane_id, pane] : panes_) action(*pane);
 }
 
-// ---------------------------------------------------------------- Ввод
+// ---------------------------------------------------------------- Session
+
+// Returns false if there is nothing to restore; the window is then set up as new.
+bool App::restore_session(int show) {
+    SavedSession session;
+    if (!session_owner_ || !session_enabled() || !parse_session(load_session_text(), session)) return false;
+    if (session.command != to_utf8(command_)) return false;
+    Layout loaded;
+    if (!loaded.deserialize(session.layout)) return false;
+    std::vector<int> ids = loaded.pane_ids();
+    if (ids.size() != session.panes.size()) return false;
+    for (const SavedPane& saved : session.panes)
+        if (std::find(ids.begin(), ids.end(), saved.id) == ids.end()) return false;
+
+    if (session.right - session.left >= 200 && session.bottom - session.top >= 100) {
+        WINDOWPLACEMENT placement = {};
+        placement.length = sizeof(placement);
+        placement.rcNormalPosition = {session.left, session.top, session.right, session.bottom};
+        placement.showCmd = session.maximized ? SW_SHOWMAXIMIZED : static_cast<UINT>(show);
+        SetWindowPlacement(window_, &placement);
+    } else {
+        ShowWindow(window_, show);
+    }
+    layout_.deserialize(session.layout);
+    relayout();
+    for (const SavedPane& saved : session.panes)
+        for (const std::string& command : saved.commands) add_command(commands_, command);
+    for (const SavedPane& saved : session.panes) {
+        next_id_ = std::max(next_id_, saved.id + 1);
+        std::wstring directory = to_wide(saved.directory);
+        if (!directory_exists(directory)) directory.clear();
+        // A pane that did not start is removed; the error has already been shown.
+        if (!open_pane(saved.id, layout_.rect_of(saved.id), directory, saved.history)) layout_.close(saved.id);
+    }
+    if (panes_.empty()) return true;
+    set_active(find(session.active_id) ? session.active_id : panes_.begin()->first);
+    relayout();
+    return true;
+}
+
+void App::save_session() {
+    if (!session_owner_ || panes_.empty() || !session_enabled()) return;
+    SavedSession session;
+    session.command = to_utf8(command_);
+    WINDOWPLACEMENT placement = {};
+    placement.length = sizeof(placement);
+    if (GetWindowPlacement(window_, &placement)) {
+        const RECT& normal = placement.rcNormalPosition;
+        session.left = normal.left;
+        session.top = normal.top;
+        session.right = normal.right;
+        session.bottom = normal.bottom;
+        session.maximized = placement.showCmd == SW_SHOWMAXIMIZED;
+    }
+    session.layout = layout_.serialize();
+    session.active_id = active_id_;
+    for (auto& [pane_id, pane] : panes_) {
+        session.panes.push_back({pane_id, to_utf8(directory_of(*pane)),
+                                 pane->recalling ? pane->recalled_history : pane->screen->history_text(), {}});
+    }
+    session.panes.front().commands = commands_;  // one list for all panes
+    if (save_session_text(serialize_session(session))) session_dirty_ = false;
+}
+
+// Lets the next window own the session while this process is still closing programs.
+void App::release_session() {
+    if (session_owner_) CloseHandle(session_owner_);
+    session_owner_ = nullptr;
+}
+
+// ---------------------------------------------------------------- Input
 
 void App::before_input(Pane& pane) {
     pane.screen->clear_selection();
@@ -352,21 +570,15 @@ void App::paste() {
     std::u32string text;
     if (HANDLE memory = GetClipboardData(CF_UNICODETEXT)) {
         if (const auto* source = static_cast<const wchar_t*>(GlobalLock(memory))) {
-            size_t limit = GlobalSize(memory) / sizeof(wchar_t);
-            for (size_t i = 0; i < limit && source[i]; i++) {
-                uint32_t unit = source[i];
-                if (unit >= 0xD800 && unit < 0xDC00 && i + 1 < limit && source[i + 1] >= 0xDC00 && source[i + 1] < 0xE000) {
-                    unit = 0x10000 + ((unit - 0xD800) << 10) + (source[i + 1] - 0xDC00u);
-                    i++;
-                } else if (unit >= 0xD800 && unit < 0xE000) {
-                    unit = 0xFFFD;
-                }
-                text += static_cast<char32_t>(unit);
-            }
+            text = to_code_points(source, GlobalSize(memory) / sizeof(wchar_t));
             GlobalUnlock(memory);
         }
     }
     CloseClipboard();
+    paste_text(text);
+}
+
+void App::paste_text(const std::u32string& text) {
     if (text.empty()) return;
     for_input_targets([&](Pane& pane) {
         if (pane.finished) return;
@@ -375,13 +587,51 @@ void App::paste() {
     });
 }
 
+void App::remember_selection(const Pane& pane) {
+    std::wstring text = to_wide(pane.screen->selected_text());
+    if (text.empty()) return;
+    primary_ = to_code_points(text.data(), text.size());
+    copy();  // like PuTTY: selected means copied
+}
+
+// Right button pastes, like in PuTTY: selecting has already copied the text.
+// With Ctrl, or on the pane title, it opens the menu.
+void App::right_click(int x_pos, int y_pos) {
+    if (drag_ != Drag::kNone) return;
+    Pane* pane = find(zoomed_id_ ? zoomed_id_ : layout_.pane_at(x_pos, y_pos));
+    if (!pane) return;
+    set_active(pane->id);
+    bool on_text = renderer_.grid_rect(pane->rect).contains(x_pos, y_pos);
+    if (!on_text || pressed(VK_CONTROL)) {
+        show_menu(x_pos, y_pos);
+    } else if (forward_mouse(*pane, x_pos, y_pos, 3, true)) {
+        forward_mouse(*pane, x_pos, y_pos, 3, false);
+    } else {
+        paste();
+    }
+}
+
+// Middle button: paste the last selection, or the clipboard if there is none.
+void App::middle_click(int x_pos, int y_pos) {
+    if (drag_ != Drag::kNone) return;
+    Pane* pane = find(zoomed_id_ ? zoomed_id_ : layout_.pane_at(x_pos, y_pos));
+    if (!pane || !renderer_.grid_rect(pane->rect).contains(x_pos, y_pos)) return;
+    set_active(pane->id);
+    if (forward_mouse(*pane, x_pos, y_pos, 2, true)) {
+        forward_mouse(*pane, x_pos, y_pos, 2, false);
+        return;
+    }
+    if (primary_.empty()) paste();
+    else paste_text(primary_);
+}
+
 void App::change_font(int points) {
     font_points_ = std::clamp(points, kMinFontPoints, kMaxFontPoints);
     renderer_.set_scale(window_dpi(), font_points_);
     relayout();
 }
 
-// Клавиши самого терминала. Работают по коду клавиши, раскладка не важна.
+// Keys of the terminal itself. Matched by key code, so the keyboard layout does not matter.
 bool App::application_key(WPARAM key, bool control, bool shift, bool alt) {
     Pane* pane = active();
     if (!pane) return false;
@@ -437,7 +687,7 @@ bool App::application_key(WPARAM key, bool control, bool shift, bool alt) {
     return false;
 }
 
-// true = сообщение обработано, TranslateMessage вызывать не нужно.
+// true = message handled, TranslateMessage is not needed.
 bool App::key_down(const MSG& message) {
     WPARAM key = message.wParam;
     bool control = pressed(VK_CONTROL), shift = pressed(VK_SHIFT), alt = pressed(VK_MENU);
@@ -445,11 +695,11 @@ bool App::key_down(const MSG& message) {
     if (alt && !control && (key == VK_F4 || key == VK_SPACE)) return false;
     VTermKey special = translate_key(key);
     if (special != VTERM_KEY_NONE) {
-        if (alt && (key == VK_TAB || key == VK_ESCAPE)) return false;  // системные сочетания
+        if (alt && (key == VK_TAB || key == VK_ESCAPE)) return false;  // system shortcuts
         send_key(special, current_modifiers());
         return true;
     }
-    // Ctrl+буква отправляем сами: так Ctrl+C работает и в русской раскладке.
+    // Send Ctrl+letter ourselves: this way Ctrl+C also works in the Russian layout.
     if (control && !alt && key >= 'A' && key <= 'Z') {
         type_character(static_cast<wchar_t>(key - 'A' + 1), false);
         return true;
@@ -461,7 +711,7 @@ bool App::key_down(const MSG& message) {
     return false;
 }
 
-// ---------------------------------------------------------------- Мышь
+// ---------------------------------------------------------------- Mouse
 
 TextPosition App::text_position(const Pane& pane, int x_pos, int y_pos) const {
     PaneRect grid = renderer_.grid_rect(pane.rect);
@@ -513,10 +763,11 @@ void App::mouse_down(int x_pos, int y_pos, bool double_click) {
     selection_started_ = false;
     if (double_click) {
         pane->screen->select_word(position);
+        remember_selection(*pane);
         drag_ = Drag::kNone;
         ReleaseCapture();
     } else {
-        SetTimer(window_, kSelectionTimer, 50, nullptr);  // прокрутка при выходе за край
+        SetTimer(window_, kSelectionTimer, 50, nullptr);  // scrolls when dragged past the edge
     }
     repaint(*pane);
 }
@@ -569,6 +820,8 @@ void App::mouse_up(int x_pos, int y_pos) {
     drag_node_ = nullptr;
     KillTimer(window_, kSelectionTimer);
     if (GetCapture() == window_) ReleaseCapture();
+    if (finished_drag == Drag::kSelection && selection_started_)
+        if (Pane* pane = find(drag_pane_)) remember_selection(*pane);
     if (finished_drag == Drag::kProgram)
         if (Pane* pane = find(drag_pane_)) forward_mouse(*pane, x_pos, y_pos, 1, false);
 }
@@ -599,21 +852,37 @@ void App::mouse_wheel(int x_pos, int y_pos, int delta) {
 void App::show_menu(int x_pos, int y_pos) {
     HMENU menu = CreatePopupMenu();
     UINT copy_state = active()->screen->has_selection() ? MF_ENABLED : MF_GRAYED;
-    AppendMenuW(menu, MF_STRING | copy_state, kMenuCopy, L"Копировать\tCtrl+Shift+C");
-    AppendMenuW(menu, MF_STRING, kMenuPaste, L"Вставить\tCtrl+Shift+V");
+    AppendMenuW(menu, MF_STRING | copy_state, kMenuCopy, (text_of(Text::kMenuCopy) + L"\tCtrl+Shift+C").c_str());
+    AppendMenuW(menu, MF_STRING, kMenuPaste, (text_of(Text::kMenuPaste) + L"\tCtrl+Shift+V").c_str());
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, kMenuSplitTopBottom, L"Разделить сверху/снизу\tCtrl+Shift+O");
-    AppendMenuW(menu, MF_STRING, kMenuSplitLeftRight, L"Разделить слева/справа\tCtrl+Shift+E");
-    AppendMenuW(menu, MF_STRING | (zoomed_id_ ? MF_CHECKED : 0), kMenuZoom, L"Развернуть панель\tCtrl+Shift+X");
+    AppendMenuW(menu, MF_STRING, kMenuSplitTopBottom, (text_of(Text::kMenuSplitTopBottom) + L"\tCtrl+Shift+O").c_str());
+    AppendMenuW(menu, MF_STRING, kMenuSplitLeftRight, (text_of(Text::kMenuSplitLeftRight) + L"\tCtrl+Shift+E").c_str());
+    AppendMenuW(menu, MF_STRING | (zoomed_id_ ? MF_CHECKED : 0), kMenuZoom, (text_of(Text::kMenuZoom) + L"\tCtrl+Shift+X").c_str());
     AppendMenuW(menu, MF_STRING | (broadcast_ ? MF_CHECKED : 0), kMenuBroadcast,
-                broadcast_ ? L"Ввод во все панели\tAlt+O" : L"Ввод во все панели\tAlt+A");
+                (text_of(Text::kMenuBroadcast) + (broadcast_ ? L"\tAlt+O" : L"\tAlt+A")).c_str());
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, kMenuClose, L"Закрыть панель\tCtrl+Shift+W");
+    AppendMenuW(menu, MF_STRING, kMenuClose, (text_of(Text::kMenuClose) + L"\tCtrl+Shift+W").c_str());
+    std::vector<LanguageInfo> languages = available_languages();
+    std::string saved = saved_language();
+    HMENU language_menu = CreatePopupMenu();
+    AppendMenuW(language_menu, MF_STRING | (saved.empty() ? MF_CHECKED : 0), kMenuLanguageAuto,
+                text_of(Text::kMenuLanguageAuto).c_str());
+    for (size_t i = 0; i < languages.size(); i++)
+        AppendMenuW(language_menu, MF_STRING | (languages[i].code == saved ? MF_CHECKED : 0), kMenuLanguageFirst + i,
+                    to_wide(languages[i].name).c_str());
+    // The submenu is destroyed together with the menu.
+    InsertMenuW(menu, kMenuClose, MF_BYCOMMAND | MF_POPUP, reinterpret_cast<UINT_PTR>(language_menu),
+                text_of(Text::kMenuLanguage).c_str());
+    InsertMenuW(menu, kMenuClose, MF_BYCOMMAND | MF_STRING | (session_enabled() ? MF_CHECKED : 0), kMenuSession,
+                text_of(Text::kMenuSession).c_str());
     POINT point = {x_pos, y_pos};
     ClientToScreen(window_, &point);
     UINT chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, point.x, point.y, 0, window_, nullptr);
     DestroyMenu(menu);
     if (!active()) return;
+    if (chosen == kMenuLanguageAuto) choose_language("");
+    if (chosen >= kMenuLanguageFirst && chosen - kMenuLanguageFirst < languages.size())
+        choose_language(languages[chosen - kMenuLanguageFirst].code);
     switch (chosen) {
         case kMenuCopy: copy(); break;
         case kMenuPaste: paste(); break;
@@ -622,11 +891,21 @@ void App::show_menu(int x_pos, int y_pos) {
         case kMenuZoom: toggle_zoom(); break;
         case kMenuBroadcast: set_broadcast(!broadcast_); break;
         case kMenuClose: close_pane(active_id_); break;
+        case kMenuSession:
+            enable_session(!session_enabled());
+            save_session();
+            break;
         default: break;
     }
 }
 
-// ---------------------------------------------------------------- Вывод и отрисовка
+void App::choose_language(const std::string& code) {
+    change_language(code);
+    update_window_title();
+    repaint_all();
+}
+
+// ---------------------------------------------------------------- Output and drawing
 
 void App::receive_output(int pane_id) {
     Pane* pane = find(pane_id);
@@ -635,9 +914,16 @@ void App::receive_output(int pane_id) {
     if (output.empty()) return;
     std::string previous_title = pane->screen->title();
     pane->screen->feed(output.data(), output.size());
-    repaint(*pane);
-    if (pane_id == active_id_ && pane->screen->title() != previous_title) update_window_title();
-    // Сплошной поток вывода не должен оставлять окно без перерисовки.
+    session_dirty_ = true;
+    if (is_plain_cmd() && !pane->recalling)
+        for (const std::string& line : pane->screen->take_prompt_lines())
+            add_command(commands_, command_from_prompt(line));
+    if (!pane->recalling) repaint(*pane);
+    if (pane->screen->title() != previous_title) {
+        read_directory_from_title(*pane);
+        if (pane_id == active_id_) update_window_title();
+    }
+    // Continuous output must not leave the window without repainting.
     if (GetTickCount64() - last_paint_ >= kFrameMs) UpdateWindow(window_);
 }
 
@@ -650,8 +936,8 @@ void App::program_exited(int pane_id, DWORD exit_code) {
         return;
     }
     pane->finished = true;
-    std::string note = "\r\n\x1b[0;93m[Программа завершилась с кодом " + std::to_string(static_cast<int>(exit_code)) +
-                       ". Enter - закрыть панель]\x1b[0m\r\n";
+    std::string note = "\r\n\x1b[0;93m[" +
+                       translate(Text::kPaneExited, {std::to_string(static_cast<int>(exit_code))}) + "]\x1b[0m\r\n";
     pane->screen->feed(note.data(), note.size());
     repaint(*pane);
 }
@@ -714,8 +1000,8 @@ void App::update_window_title() {
     if (!pane) return;
     std::wstring title = pane->screen->title().empty() ? pane->fallback_title : to_wide(pane->screen->title());
     title += std::wstring(L" - ") + kAppName;
-    if (zoomed_id_) title += L" [развёрнуто, панелей: " + std::to_wstring(panes_.size()) + L"]";
-    if (broadcast_) title += L" [ВВОД ВО ВСЕ ПАНЕЛИ]";
+    if (zoomed_id_) title += L" [" + text_of(Text::kTitleZoomed, {std::to_string(panes_.size())}) + L"]";
+    if (broadcast_) title += L" [" + text_of(Text::kTitleBroadcast) + L"]";
     SetWindowTextW(window_, title.c_str());
 }
 
@@ -727,7 +1013,7 @@ UINT App::window_dpi() const {
     return dpi ? dpi : 96;
 }
 
-// ---------------------------------------------------------------- Окно
+// ---------------------------------------------------------------- Window
 
 LRESULT CALLBACK App::window_procedure(HWND window, UINT message, WPARAM wide, LPARAM low) {
     if (message == WM_NCCREATE) {
@@ -756,16 +1042,18 @@ LRESULT App::handle(UINT message, WPARAM wide, LPARAM low) {
             return 0;
         case WM_CHAR: type_character(static_cast<wchar_t>(wide), false); return 0;
         case WM_SYSCHAR:
-            if (wide == L' ') break;  // Alt+пробел: системное меню
+            if (wide == L' ') break;  // Alt+Space: system menu
             type_character(static_cast<wchar_t>(wide), true);
             return 0;
         case WM_SYSCOMMAND:
-            // Одиночный Alt или F10 не должен уводить фокус в меню окна.
+            // A single Alt or F10 must not move focus to the window menu.
             if ((wide & 0xFFF0) == SC_KEYMENU && low != ' ') return 0;
             break;
         case WM_LBUTTONDOWN: mouse_down(x_pos, y_pos, false); return 0;
         case WM_LBUTTONDBLCLK: mouse_down(x_pos, y_pos, true); return 0;
         case WM_LBUTTONUP: mouse_up(x_pos, y_pos); return 0;
+        case WM_MBUTTONDOWN: middle_click(x_pos, y_pos); return 0;
+        case WM_MBUTTONDBLCLK: middle_click(x_pos, y_pos); return 0;
         case WM_MOUSEMOVE: mouse_move(x_pos, y_pos); return 0;
         case WM_CAPTURECHANGED:
             if (reinterpret_cast<HWND>(low) != window_) {
@@ -780,15 +1068,10 @@ LRESULT App::handle(UINT message, WPARAM wide, LPARAM low) {
             mouse_wheel(point.x, point.y, GET_WHEEL_DELTA_WPARAM(wide));
             return 0;
         }
-        case WM_RBUTTONUP: {
-            Pane* pane = find(zoomed_id_ ? zoomed_id_ : layout_.pane_at(x_pos, y_pos));
-            if (!pane) return 0;
-            set_active(pane->id);
-            if (forward_mouse(*pane, x_pos, y_pos, 3, true)) forward_mouse(*pane, x_pos, y_pos, 3, false);
-            else show_menu(x_pos, y_pos);
-            return 0;
-        }
+        case WM_RBUTTONUP: right_click(x_pos, y_pos); return 0;
         case WM_TIMER:
+            if (wide == kSessionTimer && session_dirty_) save_session();
+            if (wide == kRecallTimer) finish_recalls();
             if (wide == kSelectionTimer && drag_ == Drag::kSelection) {
                 Pane* pane = find(drag_pane_);
                 POINT point;
@@ -826,12 +1109,17 @@ LRESULT App::handle(UINT message, WPARAM wide, LPARAM low) {
         }
         case WM_CLOSE:
             if (panes_.size() > 1) {
-                std::wstring question = L"Открыто панелей: " + std::to_wstring(panes_.size()) + L". Закрыть все?";
+                std::wstring question = text_of(Text::kConfirmClose, {std::to_string(panes_.size())});
                 if (MessageBoxW(window_, question.c_str(), kAppName, MB_OKCANCEL | MB_ICONQUESTION) != IDOK) return 0;
             }
+            save_session();
             DestroyWindow(window_);
             return 0;
+        case WM_ENDSESSION:
+            if (wide) save_session();
+            return 0;
         case WM_DESTROY:
+            release_session();
             panes_.clear();
             release_buffer();
             PostQuitMessage(0);
@@ -849,7 +1137,8 @@ bool App::create(const std::wstring& command, int show) {
     window_class.style = CS_DBLCLKS;
     window_class.lpfnWndProc = window_procedure;
     window_class.hInstance = instance;
-    window_class.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(1));
+    window_class.hIcon = load_icon(SM_CXICON, SM_CYICON);
+    window_class.hIconSm = load_icon(SM_CXSMICON, SM_CYSMICON);
     window_class.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     window_class.lpszClassName = kAppName;
     RegisterClassExW(&window_class);
@@ -860,15 +1149,27 @@ bool App::create(const std::wstring& command, int show) {
     renderer_.set_scale(dpi, font_points_);
     SetWindowPos(window_, nullptr, 0, 0, MulDiv(1000, dpi, 96), MulDiv(640, dpi, 96),
                  SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    // Only one window works with the session; the others start empty and do not overwrite it.
+    session_owner_ = CreateMutexW(nullptr, FALSE, L"Local\\WinTerminatorSession");
+    if (GetLastError() == ERROR_ALREADY_EXISTS) release_session();
+    if (restore_session(show)) {
+        if (panes_.empty()) {
+            DestroyWindow(window_);
+            return false;
+        }
+        SetTimer(window_, kSessionTimer, kSessionSaveMs, nullptr);
+        return true;
+    }
     int first_id = next_id_++;
     layout_.set_root(first_id);
     relayout();
-    if (!open_pane(first_id, layout_.rect_of(first_id))) {
+    if (!open_pane(first_id, layout_.rect_of(first_id), L"", "")) {
         DestroyWindow(window_);
         return false;
     }
     set_active(first_id);
     ShowWindow(window_, show);
+    SetTimer(window_, kSessionTimer, kSessionSaveMs, nullptr);
     return true;
 }
 
@@ -883,7 +1184,7 @@ int App::run() {
     return static_cast<int>(message.wParam);
 }
 
-// Всё после имени exe - команда для панелей как есть, с кавычками.
+// Everything after the exe name is the pane command as is, with quotes.
 std::wstring command_from_arguments() {
     const wchar_t* cursor = GetCommandLineW();
     bool quoted = false;
@@ -895,19 +1196,21 @@ std::wstring command_from_arguments() {
 }  // namespace
 
 int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int show) {
+    initialize_language();
     if (!ConPtySession::supported()) {
-        MessageBoxW(nullptr, L"Нужна Windows 10 версии 1809 или новее (ConPTY).", kAppName, MB_ICONERROR);
+        MessageBoxW(nullptr, text_of(Text::kErrorNoConPty).c_str(), kAppName, MB_ICONERROR);
         return 1;
     }
-    // Если нас запустили с перенаправлением, программы в панелях унаследовали бы
-    // чужие стандартные дескрипторы и вывод ушёл бы мимо панели.
+    // If we were started with redirection, programs in panes would inherit
+    // foreign standard handles and their output would bypass the pane.
     for (DWORD stream : {STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE}) SetStdHandle(stream, nullptr);
+    set_directory_prompt();
     int exit_code = 1;
     {
         App app;
         if (app.create(command_from_arguments(), show)) exit_code = app.run();
     }
     ConPtySession::wait_for_cleanup(3000);
-    // Не ждём зависшие программы: их псевдоконсоль закроет система.
+    // Do not wait for hung programs: the system will close their pseudoconsole.
     ExitProcess(static_cast<UINT>(exit_code));
 }

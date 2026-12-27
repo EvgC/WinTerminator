@@ -1,1 +1,1 @@
-libvterm 0.3.3, https://github.com/neovim/libvterm, commit 934bc2fbf21800ac3458a499df8820ca5fb45fd3, без изменений
+libvterm 0.3.3, https://github.com/neovim/libvterm, commit 934bc2fbf21800ac3458a499df8820ca5fb45fd3, unmodified

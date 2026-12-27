@@ -1,10 +1,12 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 WinTerminator authors
 #include "terminal_screen.h"
 
 #include <algorithm>
 #include <cstring>
 
 namespace {
-constexpr uint32_t kWideRightHalf = 0xFFFFFFFFu;  // так libvterm метит правую половину
+constexpr uint32_t kWideRightHalf = 0xFFFFFFFFu;  // libvterm marks the right half this way
 
 const uint8_t kPalette[16][3] = {
     {12, 12, 12}, {197, 15, 31}, {19, 161, 14}, {193, 156, 0},
@@ -52,8 +54,8 @@ TerminalScreen::TerminalScreen(int rows, int columns, size_t max_scrollback)
         callbacks.bell = handle_bell;
         callbacks.sb_clear = handle_clear_scrollback;
         callbacks.sb_pushline4 = handle_push_line;
-        // sb_popline не задан намеренно: ConPTY не знает о нашей прокрутке, и если
-        // при увеличении окна вернуть строки на экран, координаты разойдутся.
+        // sb_popline is left unset on purpose: ConPTY does not know about our scrollback, so
+        // pulling lines back on screen when the window grows would desync the coordinates.
         return callbacks;
     }();
     vterm_screen_set_callbacks(screen_, &kCallbacks, this);
@@ -135,7 +137,7 @@ void TerminalScreen::read_line(int64_t line, std::vector<Cell>& cells) const {
 
 int TerminalScreen::handle_push_line(int columns, const VTermScreenCell* cells, bool continuation, void* user) {
     auto* self = static_cast<TerminalScreen*>(user);
-    if (self->max_scrollback_ == 0) return 1;
+    if (self->max_scrollback_ == 0 || self->scrollback_frozen_) return 1;
     ScrollbackLine line;
     line.continuation = continuation;
     line.cells.reserve(columns);
@@ -145,7 +147,7 @@ int TerminalScreen::handle_push_line(int columns, const VTermScreenCell* cells, 
         cell.background = convert_color(self->screen_, cells[column].bg);
         line.cells.push_back(cell);
     }
-    // Пустой хвост строки не храним: экономит память.
+    // Do not store the empty tail of a line: saves memory.
     while (!line.cells.empty()) {
         const Cell& last = line.cells.back();
         if (last.chars[0] || last.width != 1 || last.flags || last.background != kDefaultColor) break;
@@ -153,7 +155,7 @@ int TerminalScreen::handle_push_line(int columns, const VTermScreenCell* cells, 
     }
     line.cells.shrink_to_fit();
     self->scrollback_.push_back(std::move(line));
-    if (self->scroll_offset_ > 0) self->scroll_offset_++;  // вид остаётся на месте
+    if (self->scroll_offset_ > 0) self->scroll_offset_++;  // the view stays in place
     if (self->scrollback_.size() > self->max_scrollback_) {
         self->scrollback_.pop_front();
         self->evicted_++;
@@ -164,6 +166,7 @@ int TerminalScreen::handle_push_line(int columns, const VTermScreenCell* cells, 
 
 int TerminalScreen::handle_clear_scrollback(void* user) {
     auto* self = static_cast<TerminalScreen*>(user);
+    if (self->scrollback_frozen_) return 1;
     self->evicted_ += static_cast<int64_t>(self->scrollback_.size());
     self->scrollback_.clear();
     self->scroll_offset_ = 0;
@@ -273,7 +276,7 @@ std::string TerminalScreen::selected_text() const {
     for (int64_t line = from_line; line <= to_line; line++) {
         int from = line == selection_start_.line ? selection_start_.column : 0;
         int to = line == selection_end_.line ? selection_end_.column : columns_ - 1;
-        // Перенесённую по ширине строку склеиваем обратно.
+        // Join a line that was wrapped at the pane width.
         bool wrapped = line < to_line && is_continuation(line + 1);
         append_line_text(line, from, to, !wrapped, output);
         if (line < to_line && !wrapped) output += '\n';
@@ -281,12 +284,90 @@ std::string TerminalScreen::selected_text() const {
     return output;
 }
 
+uint32_t TerminalScreen::char_at(int64_t line, int column) const {
+    if (line < first_line() || column < 0) return 0;
+    if (line < live_top()) {
+        const std::vector<Cell>& cells = scrollback_[static_cast<size_t>(line - evicted_)].cells;
+        return static_cast<size_t>(column) < cells.size() ? cells[column].chars[0] : 0;
+    }
+    VTermScreenCell cell;
+    int row = static_cast<int>(line - live_top());
+    if (row >= rows_ || column >= columns_ || !vterm_screen_get_cell(screen_, VTermPos{row, column}, &cell)) return 0;
+    return cell.chars[0];
+}
+
+// The line continues the previous one. ConPTY does not always mark this, so a full previous row counts too.
+bool TerminalScreen::is_joined(int64_t line) const {
+    if (line <= first_line()) return false;
+    uint32_t last = char_at(line - 1, columns_ - 1);
+    return is_continuation(line) || (last != 0 && last != ' ');
+}
+
+int64_t TerminalScreen::cursor_line_start() const {
+    constexpr int kMaxJoinedRows = 100;
+    int64_t line = live_top() + cursor().row;
+    for (int i = 0; i < kMaxJoinedRows && is_joined(line); i++) line--;
+    return line;
+}
+
+std::vector<std::string> TerminalScreen::take_prompt_lines() {
+    std::vector<std::string> found;
+    if (alternate_screen_) return found;
+    int64_t end = cursor_line_start();
+    // The cursor went up: the screen was cleared or redrawn, look at all of it.
+    int64_t start = prompt_scan_line_ > end ? live_top() : prompt_scan_line_;
+    for (int64_t line = std::max(start, first_line()); line < end; line++) {
+        if (char_at(line, 1) != ':' || char_at(line, 2) != '\\' || is_joined(line)) continue;
+        std::string text;
+        int64_t last = line;
+        while (last + 1 < end && is_joined(last + 1)) last++;
+        for (int64_t part = line; part <= last; part++) append_line_text(part, 0, columns_ - 1, part == last, text);
+        found.push_back(text);
+        line = last;
+    }
+    prompt_scan_line_ = end;
+    return found;
+}
+
+std::string TerminalScreen::history_text() const {
+    int64_t last_line = live_top() - 1;
+    if (!alternate_screen_) {
+        for (int row = rows_ - 1; row >= 0 && last_line < live_top(); row--) {
+            std::string text;
+            append_line_text(live_top() + row, 0, columns_ - 1, true, text);
+            if (!text.empty()) last_line = live_top() + row;
+        }
+    }
+    std::string output;
+    for (int64_t line = first_line(); line <= last_line; line++) {
+        bool wrapped = line < last_line && is_continuation(line + 1);
+        append_line_text(line, 0, columns_ - 1, !wrapped, output);
+        if (line < last_line && !wrapped) output += '\n';
+    }
+    return output;
+}
+
+void TerminalScreen::restore_history(const std::string& text) {
+    if (text.empty()) return;
+    std::string bytes;
+    for (char symbol : text) {
+        if (symbol == '\n') bytes += "\r\n";
+        else if (static_cast<unsigned char>(symbol) >= 0x20 && symbol != 0x7F) bytes += symbol;
+    }
+    bytes += "\r\n";
+    feed(bytes.data(), bytes.size());
+    // ConPTY clears the screen at start, so move the rest of the text into the scrollback.
+    int remaining = cursor().row;
+    std::string scroll = "\x1b[" + std::to_string(rows_) + ";1H" + std::string(remaining, '\n') + "\x1b[H\x1b[2J";
+    feed(scroll.data(), scroll.size());
+}
+
 void TerminalScreen::send_raw(const char* bytes, size_t length) {
     if (on_send) on_send(bytes, length);
 }
 
 void TerminalScreen::send_key(VTermKey key, VTermModifier modifiers) {
-    // Для этих клавиш libvterm с модификаторами выдаёт CSI u, который ConPTY не понимает.
+    // With modifiers libvterm sends CSI u for these keys, which ConPTY does not understand.
     bool alt = modifiers & VTERM_MOD_ALT, control = modifiers & VTERM_MOD_CTRL;
     char simple = 0;
     if (key == VTERM_KEY_BACKSPACE) simple = control ? '\b' : '\x7f';
@@ -317,7 +398,7 @@ void TerminalScreen::paste(const std::u32string& text) {
         } else if (code_point == '\r' || code_point == '\t') {
             bytes += static_cast<char>(code_point);
         } else if (code_point >= 0x20 && !(code_point >= 0x7F && code_point < 0xA0)) {
-            append_utf8(code_point, bytes);  // управляющие символы из буфера не пропускаем
+            append_utf8(code_point, bytes);  // control characters from the clipboard are dropped
         }
     }
     vterm_keyboard_start_paste(vterm_);

@@ -1,4 +1,6 @@
-// Отрисовка на GDI: шрифты, сетка символов, заголовки панелей.
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 WinTerminator authors
+// GDI drawing: fonts, character grid, pane titles.
 #pragma once
 #include <windows.h>
 
@@ -12,8 +14,8 @@ struct PaneView {
     const TerminalScreen* screen;
     PaneRect rect;
     std::wstring title;
-    bool active;     // у панели фокус ввода
-    bool receiving;  // получает ввод в режиме "во все панели"
+    bool active;     // the pane has input focus
+    bool receiving;  // receives input in broadcast mode
 };
 
 class Renderer {
@@ -25,7 +27,7 @@ public:
     int cell_height() const { return cell_height_; }
     int title_height() const { return title_height_; }
 
-    // Прямоугольники частей панели.
+    // Rectangles of the pane parts.
     PaneRect grid_rect(const PaneRect& pane) const;
     PaneRect scrollbar_rect(const PaneRect& pane) const;
     PaneRect scrollbar_thumb(const PaneRect& pane, const TerminalScreen& screen) const;
@@ -41,10 +43,11 @@ private:
 
     int dpi_ = 96;
     int cell_width_ = 8, cell_height_ = 16, title_height_ = 20;
-    HFONT fonts_[4] = {};  // бит 0 = жирный, бит 1 = курсив
+    HFONT fonts_[4] = {};  // bit 0 = bold, bit 1 = italic
     HFONT title_font_ = nullptr;
     std::vector<Cell> cells_;
 };
 
 void fill_rect(HDC context, const PaneRect& rect, COLORREF color);
 std::wstring to_wide(const std::string& utf8);
+std::string to_utf8(const std::wstring& wide);

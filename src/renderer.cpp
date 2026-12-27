@@ -1,6 +1,10 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 WinTerminator authors
 #include "renderer.h"
 
 #include <algorithm>
+
+#include "language.h"
 
 namespace {
 constexpr COLORREF kForeground = RGB(204, 204, 204);
@@ -31,7 +35,7 @@ const wchar_t* choose_font(HDC context) {
     return L"Courier New";
 }
 
-// Символы, которые GDI не переставляет и рисует ровно в одну ячейку.
+// Characters that GDI does not reorder and draws in exactly one cell.
 bool is_simple(const Cell& cell) {
     uint32_t code_point = cell.chars[0];
     return cell.width == 1 && !cell.chars[1] && (code_point < 0x0590 || (code_point >= 0x2010 && code_point < 0x2600));
@@ -59,6 +63,14 @@ std::wstring to_wide(const std::string& utf8) {
     std::wstring wide(length, L'\0');
     MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), wide.data(), length);
     return wide;
+}
+
+std::string to_utf8(const std::wstring& wide) {
+    int source_length = static_cast<int>(wide.size());
+    int length = WideCharToMultiByte(CP_UTF8, 0, wide.data(), source_length, nullptr, 0, nullptr, nullptr);
+    std::string utf8(length, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, wide.data(), source_length, utf8.data(), length, nullptr, nullptr);
+    return utf8;
 }
 
 Renderer::~Renderer() { release_fonts(); }
@@ -233,7 +245,8 @@ void Renderer::draw_pane(HDC context, const PaneView& view) {
     SetBkMode(context, TRANSPARENT);
     SetTextColor(context, RGB(255, 255, 255));
     std::wstring caption = view.title + L"   " + std::to_wstring(screen.columns()) + L"x" + std::to_wstring(screen.rows());
-    if (screen.scroll_offset()) caption += L"   выше на " + std::to_wstring(screen.scroll_offset());
+    if (screen.scroll_offset())
+        caption += L"   " + to_wide(translate(Text::kPaneScrolled, {std::to_string(screen.scroll_offset())}));
     RECT title_area = {title.left + scaled(6), title.top, title.right - scaled(4), title.bottom};
     DrawTextW(context, caption.data(), static_cast<int>(caption.size()), &title_area,
               DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);

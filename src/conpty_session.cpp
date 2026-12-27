@@ -1,4 +1,10 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 WinTerminator authors
 #include "conpty_session.h"
+
+#include "language.h"
+#include "process_directory.h"
+#include "renderer.h"
 
 #include <atomic>
 #include <condition_variable>
@@ -7,13 +13,13 @@
 #include <vector>
 
 namespace {
-// Функции ConPTY берём динамически, чтобы на старой Windows показать понятное сообщение.
+// ConPTY functions are loaded dynamically to show a clear message on old Windows.
 using CreatePseudoConsoleFn = HRESULT(WINAPI*)(COORD, HANDLE, HANDLE, DWORD, void**);
 using ResizePseudoConsoleFn = HRESULT(WINAPI*)(void*, COORD);
 using ClosePseudoConsoleFn = void(WINAPI*)(void*);
 
 constexpr DWORD_PTR kAttributePseudoConsole = 0x00020016;
-constexpr size_t kOutputLimit = 1 << 20;  // при переполнении чтение ждёт окно
+constexpr size_t kOutputLimit = 1 << 20;  // when full, the reader waits for the window
 
 struct ConPtyApi {
     CreatePseudoConsoleFn create = nullptr;
@@ -43,14 +49,13 @@ void close_handle(HANDLE& handle) {
     handle = nullptr;
 }
 
-std::wstring error_text(const wchar_t* action, DWORD code) {
+std::wstring error_text(const std::string& action, DWORD code) {
     wchar_t* buffer = nullptr;
     FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
                    nullptr, code, 0, reinterpret_cast<wchar_t*>(&buffer), 0, nullptr);
-    std::wstring text = std::wstring(action) + L": ошибка " + std::to_wstring(code);
-    if (buffer) text += std::wstring(L". ") + buffer;
+    std::string details = buffer ? to_utf8(buffer) : std::string();
     LocalFree(buffer);
-    return text;
+    return to_wide(translate(Text::kErrorDetails, {action, std::to_string(code), details}));
 }
 }  // namespace
 
@@ -58,7 +63,7 @@ struct ConPtySession::Shared {
     std::mutex mutex;
     std::condition_variable output_space, input_ready;
     std::string output, input;
-    bool notified = false;  // сообщение окну уже отправлено и ещё не обработано
+    bool notified = false;  // the window has been notified and has not handled it yet
     bool closing = false;
 
     HWND window = nullptr;
@@ -73,7 +78,7 @@ struct ConPtySession::Shared {
         while (ReadFile(output_read, chunk.data(), static_cast<DWORD>(chunk.size()), &received, nullptr) && received) {
             std::unique_lock<std::mutex> lock(mutex);
             output_space.wait(lock, [&] { return closing || output.size() < kOutputLimit; });
-            // При закрытии продолжаем читать впустую: иначе ClosePseudoConsole зависнет.
+            // While closing, keep reading and discard: otherwise ClosePseudoConsole hangs.
             if (closing) continue;
             output.append(chunk.data(), received);
             if (!notified) {
@@ -147,7 +152,7 @@ void ConPtySession::wait_for_cleanup(DWORD timeout_ms) {
 
 bool ConPtySession::supported() { return api().create && api().resize && api().close; }
 
-bool ConPtySession::start(const std::wstring& command, int rows, int columns, HWND window, int pane_id,
+bool ConPtySession::start(const std::wstring& command, const std::wstring& directory, int rows, int columns, HWND window, int pane_id,
                           std::wstring& error) {
     Shared& shared = *shared_;
     shared.window = window;
@@ -155,7 +160,7 @@ bool ConPtySession::start(const std::wstring& command, int rows, int columns, HW
     HANDLE input_read = nullptr, output_write = nullptr;
     if (!CreatePipe(&input_read, &shared.input_write, nullptr, 0) ||
         !CreatePipe(&shared.output_read, &output_write, nullptr, 0)) {
-        error = error_text(L"Не удалось создать канал", GetLastError());
+        error = error_text(translate(Text::kErrorPipe), GetLastError());
         close_handle(input_read);
         close_handle(output_write);
         return false;
@@ -166,7 +171,7 @@ bool ConPtySession::start(const std::wstring& command, int rows, int columns, HW
     close_handle(output_write);
     if (FAILED(result)) {
         shared.console = nullptr;
-        error = error_text(L"Не удалось создать псевдоконсоль", static_cast<DWORD>(result));
+        error = error_text(translate(Text::kErrorPseudoConsole), static_cast<DWORD>(result));
         return false;
     }
 
@@ -184,13 +189,13 @@ bool ConPtySession::start(const std::wstring& command, int rows, int columns, HW
         UpdateProcThreadAttribute(startup.lpAttributeList, 0, kAttributePseudoConsole, shared.console,
                                   sizeof(shared.console), nullptr, nullptr) &&
         CreateProcessW(nullptr, command_line.data(), nullptr, nullptr, FALSE, EXTENDED_STARTUPINFO_PRESENT,
-                       nullptr, nullptr, &startup.StartupInfo, &process);
+                       nullptr, directory.empty() ? nullptr : directory.c_str(), &startup.StartupInfo, &process);
     DWORD start_error = GetLastError();
     if (attributes_ready) DeleteProcThreadAttributeList(startup.lpAttributeList);
 
     shared.reader = std::thread([shared_ptr = shared_] { shared_ptr->read_loop(); });
     if (!started) {
-        error = error_text((L"Не удалось запустить \"" + command + L"\"").c_str(), start_error);
+        error = error_text(translate(Text::kErrorStart, {to_utf8(command)}), start_error);
         return false;
     }
     CloseHandle(process.hThread);
@@ -214,6 +219,8 @@ void ConPtySession::resize(int rows, int columns) {
     COORD size = {static_cast<SHORT>(columns), static_cast<SHORT>(rows)};
     api().resize(shared_->console, size);
 }
+
+std::wstring ConPtySession::current_directory() const { return process_directory(shared_->process); }
 
 std::string ConPtySession::take_output() {
     std::string taken;

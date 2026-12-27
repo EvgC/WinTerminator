@@ -1,5 +1,7 @@
 #!/bin/sh
-# Сборка WinTerminator.exe на Linux, macOS или Windows (Git Bash). Нужно: pip install ziglang
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 WinTerminator authors
+# Builds WinTerminator.exe on Linux, macOS or Windows (Git Bash). Requires: pip install ziglang
 set -e
 cd "$(dirname "$0")"
 python_command=$(command -v python3 || command -v python)

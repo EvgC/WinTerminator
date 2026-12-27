@@ -1,4 +1,6 @@
 @echo off
+rem SPDX-License-Identifier: GPL-3.0-or-later
+rem Copyright (C) 2026 WinTerminator authors
 rem Build on Windows. Needs Python: pip install ziglang
 cd /d "%~dp0"
 set VTERM=third_party\libvterm
@@ -8,5 +10,5 @@ for %%f in (%VTERM%\src\*.c) do python -m ziglang cc -target x86_64-windows-gnu 
 setlocal enabledelayedexpansion
 set OBJS=
 for %%f in (build\*.o) do set OBJS=!OBJS! %%f
-python -m ziglang c++ -target x86_64-windows-gnu -O2 -std=c++17 -DNDEBUG -DUNICODE -D_UNICODE -DNOMINMAX -I%VTERM%\include src\main.cpp src\renderer.cpp src\conpty_session.cpp src\layout.cpp src\terminal_screen.cpp %OBJS% build\app.res -s -Wl,--subsystem,windows -lgdi32 -luser32 -o build\WinTerminator.exe || exit /b 1
+python -m ziglang c++ -target x86_64-windows-gnu -O2 -std=c++17 -DNDEBUG -DUNICODE -D_UNICODE -DNOMINMAX -I%VTERM%\include src\main.cpp src\renderer.cpp src\conpty_session.cpp src\process_directory.cpp src\language.cpp src\settings.cpp src\session.cpp src\layout.cpp src\terminal_screen.cpp %OBJS% build\app.res -s -Wl,--subsystem,windows -lgdi32 -luser32 -o build\WinTerminator.exe || exit /b 1
 echo build\WinTerminator.exe
