@@ -22,12 +22,15 @@ enum class Text {
     kMenuSerial,
     kMenuSerialLast,  // %1 = port
     kMenuSerialSettings,
+    kMenuSerialWrap,
     kMenuSerialClose,  // %1 = port
     kSerialReconnect,
     kSerialOffline,  // %1 = port
     kSerialBusy,  // %1 = port
     kSerialFailed,  // %1 = port, %2 = error code
     kSerialConnected,  // %1 = port and speed
+    kSerialClosed,  // %1 = port
+    kSerialSilence,  // %1 = port, %2 = details in English
     kSerialReconnecting,  // %1 = port
     kSerialNotSent,  // %1 = port
     kSerialNoLog,  // %1 = folder
@@ -43,14 +46,39 @@ enum class Text {
     kSerialNone,
     kSerialEven,
     kSerialOdd,
+    kSerialLines,
     kSerialShowTime,
     kSerialShowSent,
+    kSerialClearBuffer,
     kSerialWriteLog,
+    kSerialLogSilence,
     kSerialLogFolder,
     kSerialBrowse,
     kSerialOpen,
     kSerialCancel,
     kConfirmPaste,  // %1 = number of lines
+    kConfirmBroadcast,  // %1 = number of panes
+    kConfirmBroadcastPorts,  // %1 = names of ports
+    kMenuLook,
+    kMenuOnTop,
+    kMenuInactive,
+    kMenuBrightOnLoss,
+    kMenuFadeAfterReturn,
+    kMenuKeys,
+    kKeysClose,
+    kKeysNeighbour,
+    kKeysBorder,
+    kKeysBroadcast,
+    kKeysLastPort,
+    kKeysScroll,
+    kKeysScrollEnds,
+    kKeysFont,
+    kKeysMenu,
+    kKeysPasteSelected,
+    kKeysMenuClick,
+    kKeysRightClick,
+    kKeysMiddleClick,
+    kMenuMini,
     kCount
 };
 

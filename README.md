@@ -1,4 +1,6 @@
-# WinTerminator 1.7.0
+# WinTerminator 1.8.1
+
+*"I'll be back Win"*
 
 [Русский](README.ru.md)
 
@@ -30,7 +32,7 @@ A new pane opens in the current directory of the pane you split. In PowerShell i
 
 cmd reports its directory in the pane title. To make this work, the terminal extends the `PROMPT` variable.
 
-The window title shows the version and the platform, for example `WinTerminator 1.7.0 x64`.
+The window title shows the version and the platform, for example `WinTerminator 1.8.1 x64`.
 
 ## Keys
 
@@ -40,9 +42,10 @@ The window title shows the version and the platform, for example `WinTerminator 
 | Ctrl+Shift+E | split left/right |
 | Ctrl+Shift+W | close the COM port, or the pane if there is no port |
 | Ctrl+Shift+X | maximize the pane / restore |
+| Ctrl+Shift+M | shrink the window to the active pane / restore |
 | Alt+arrows | go to the next pane in that direction |
 | Ctrl+Shift+arrows | move the pane border (or drag it with the mouse) |
-| Alt+A / Alt+O | type in all panes: on / off |
+| Alt+A / Alt+O | type in all panes: on (asks first) / off |
 | Ctrl+Shift+S | open the last COM port in the pane |
 | Ctrl+Shift+R | reconnect the COM port |
 | Ctrl+Shift+C / Ctrl+Shift+V | copy / paste |
@@ -59,6 +62,8 @@ The mouse works like in PuTTY:
 
 If a program uses the mouse itself, hold Shift to select text.
 
+The same list is in the menu: "Keyboard shortcuts".
+
 Pasted text with several lines runs at once, line by line.
 
 ## COM port
@@ -66,11 +71,22 @@ Pasted text with several lines runs at once, line by line.
 The active pane can become a serial terminal: Ctrl+right click, "COM port", then choose a port. Ctrl+Shift+S opens the last port with its settings. If that port is already open in another pane, it offers a free one. Each port takes one pane, and several ports can be open at once. cmd keeps running behind the port. Ctrl+Shift+W closes the port and brings back the pane where it was opened; press it again to close the pane itself. After a restart of the terminal, a new cmd opens there in the same directory.
 
 - Type in the field at the bottom of the pane. The line goes to the port only when you press Enter. Up and Down show previous lines, separate for every port. Esc clears the field. If you paste several lines, the terminal asks before sending them.
-- When the board is unplugged, the text stays. The terminal waits for the same port and connects again by itself. To reconnect by hand, use the button in the pane title or Ctrl+Shift+R.
+- When the board is unplugged, the text stays. The terminal waits for the same port and connects again by itself: "I'll be back Win" is the reconnect feature. To reconnect by hand, use the button in the pane title or Ctrl+Shift+R.
 - Every port has its own settings: "COM port", "Settings...". The defaults are 115200, 8N1, no flow control, CR LF at the end of a line.
 - The log goes to `Documents\WinTerminator`, or to the folder chosen in the settings of the port: a new file each time a port is opened, with the date and time of every line. Old files are not deleted.
-- Opening a port turns on DTR and RTS. Some boards restart because of this.
+- Opening a port turns on DTR and RTS. Some boards, like ESP32 and Arduino, may restart because of this: the lines can be turned off in the settings of the port. A driver may still change them for a moment while it opens the port.
+- A long line takes one row, its end is hidden behind the right edge and appears when the pane is wider. To see it all, turn on "COM port", "Wrap long lines".
 - Sent lines are stored unencrypted in `%APPDATA%\WinTerminator\sent_COM4.txt`, except those that start with a space. If showing sent lines is on, all of them also go to the log.
+
+## Always on top
+
+A small window that stays out of your way, and one eye on it is enough. Everything is in the menu (Ctrl+right click), "Transparency":
+
+- "Always on top" keeps the window above the others. Off by default.
+- While you work in another program, the window is transparent: 85 % by default, or 100, 70, 50, 30 and 10 %. It is opaque again as soon as you click it. The text becomes transparent together with the window.
+- When a connected COM port is lost, the window becomes opaque, so you notice it. After reconnection it is transparent again. If you turn that off, it stays opaque until you click it. Both can be turned off.
+
+Ctrl+Shift+M is the opposite of a maximized pane: the whole window shrinks to the active pane and stays on top. The other panes keep running, they are just hidden. Move the small window to a corner once, and next time it opens there with the size you gave it. Every pane has its own place and size. Only you move and resize it: window managers like Dell Display Manager cannot. Ctrl+Shift+M again brings back the big window with all panes.
 
 ## Session
 
@@ -107,7 +123,7 @@ Lines without a translation are shown in English. A `ru.lang` or `en.lang` file 
 
 ## Known limitations
 
-- A board may collect its output while the port is closed. When the port opens, all of it arrives at once, and the terminal shows it instead of discarding it. The time of these lines is when they were received, not when they happened. If the buffer of the board overflows, some lines are lost or joined before they reach the terminal.
+- A board may collect its output while the port is closed. When the port opens, all of it arrives at once, and the terminal shows it instead of discarding it. The time of these lines is when they were received, not when they happened. If you do not need the old data, turn on "Clear old data when opening" in the settings of the port: everything received in the first half a second is dropped. After a restart of the computer there may be no collected output: an adapter may start to collect only after the port has been opened once. If the buffer of the board overflows, some lines are lost or joined before they reach the terminal.
 - Only lines sent with Enter go to a COM port. Ctrl+C and other control characters are not sent.
 - Several pasted lines go to the port without pauses. A slow board may miss some of them.
 - Right-to-left text (Hebrew, Arabic) inside panes is shown in reverse order.

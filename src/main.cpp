@@ -5,6 +5,7 @@
 #include <windowsx.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <functional>
 #include <map>
 #include <memory>
@@ -12,6 +13,7 @@
 #include <vector>
 
 #include "conpty_session.h"
+#include "keys_dialog.h"
 #include "language.h"
 #include "layout.h"
 #include "renderer.h"
@@ -21,6 +23,8 @@
 #include "settings.h"
 #include "terminal_screen.h"
 #include "version.h"
+#include "window_effects.h"
+#include "window_look.h"
 
 namespace {
 constexpr wchar_t kAppName[] = L"WinTerminator";
@@ -59,6 +63,8 @@ struct Pane {
     SerialConfig serial_config;
     SerialState serial_state = SerialState::kConnecting;
     DWORD serial_error = 0;
+    bool was_connected = false;
+    bool port_lost = false;  // was connected, but the connection is gone
     SerialFormatter formatter{true};
     SerialLog log;
     LineEditor editor;
@@ -68,7 +74,10 @@ struct Pane {
 
 enum MenuCommand : UINT {
     kMenuCopy = 1, kMenuPaste, kMenuSplitTopBottom, kMenuSplitLeftRight, kMenuZoom, kMenuBroadcast, kMenuClose, kMenuSession,
-    kMenuSerialLast = 50, kMenuSerialReconnect, kMenuSerialSettings,
+    kMenuKeys = 20, kMenuMini,
+    kMenuOnTop = 30, kMenuBrightOnLoss, kMenuFadeAfterReturn,
+    kMenuOpacityFirst = 40,  // followed by one id per value
+    kMenuSerialLast = 50, kMenuSerialReconnect, kMenuSerialSettings, kMenuSerialWrap,
     kMenuSerialFirst = 60,  // followed by one id per port
     kMenuLanguageAuto = 100, kMenuLanguageFirst,  // followed by one id per language
 };
@@ -99,7 +108,15 @@ private:
     void close_port_or_pane();
     void set_active(int pane_id);
     void toggle_zoom();
+    void shrink_to_pane();
+    void leave_mini();
+    void remember_mini_place();
+    void name_mini();
+    void start_window_drag(int hit);
+    void drag_window();
+    void end_window_drag();
     void set_broadcast(bool enabled);
+    void start_broadcast();
     void relayout();
     PaneRect output_rect(const Pane& pane) const;  // the pane without its input field
     bool over_text(const Pane& pane, int x_pos, int y_pos) const;
@@ -121,6 +138,8 @@ private:
     void reconnect_port(Pane& pane);
     void receive_serial(Pane& pane);
     void show_serial_text(Pane& pane, const SerialFormatter::Text& text);
+    void add_to_log(Pane& pane, const std::string& note, const SYSTEMTIME& time);
+    void note_port_closed(Pane& pane);
     void add_serial_note(Pane& pane, const std::string& note, const char* color, const SYSTEMTIME& time);
     void edit_line(Pane& pane, VTermKey key);
     void send_line(Pane& pane);
@@ -164,6 +183,8 @@ private:
     void repaint_all();
     void release_buffer();
     void update_window_title();
+    void update_look();
+    void change_look(const WindowLook& look);
     UINT window_dpi() const;
 
     HWND window_ = nullptr;
@@ -176,6 +197,24 @@ private:
     std::map<int, std::unique_ptr<Pane>> panes_;
     int next_id_ = 1, active_id_ = 0, zoomed_id_ = 0;
     bool broadcast_ = false, focused_ = false;
+    WindowLook look_;
+    WindowOpacity opacity_;
+    int shown_opacity_ = 100;
+
+    // The window shrunk to one pane.
+    // Only the user moves it: other programs, like Dell Display Manager, cannot.
+    bool mini_ = false, mini_moved_ = false, mini_sized_ = false;
+    bool user_moving_ = false;
+    std::string mini_port_;  // whose place and size are saved
+    int mini_pane_ = 0;
+    int window_drag_ = 0;  // hit test code of the caption or the edge, 0 = the window is not dragged
+    bool window_drag_started_ = false;
+    POINT window_drag_from_ = {};
+    RECT window_drag_rect_ = {};
+    bool placing_ = false;  // several changes of size in a row need only one relayout
+    WindowPlace big_place_;
+    PaneRect big_area_;
+    bool app_active_ = true;  // stays true while our dialogs and menus are open
     int font_points_ = kDefaultFontPoints;
     wchar_t high_surrogate_ = 0;
 
@@ -435,7 +474,7 @@ std::wstring App::directory_of(Pane& pane) {
 }
 
 void App::split(SplitKind kind) {
-    if (zoomed_id_) toggle_zoom();
+    if (zoomed_id_ || mini_) toggle_zoom();
     int new_id = next_id_++;
     int source_id = active_id_;
     if (!layout_.split(source_id, kind, new_id)) {
@@ -461,13 +500,21 @@ void App::close_pane(int pane_id) {
     }
     if (panes_.size() == 1) save_session();  // the last pane: the window is about to close
     if (find(pane_id)->serial) save_sent_lines(find(pane_id)->serial_config.port, find(pane_id)->editor.history());
+    if (session_owner_ && !find(pane_id)->serial && panes_.size() > 1) {
+        forget_mini_window(pane_id);
+        if (mini_pane_ == pane_id) mini_moved_ = false;
+    }
     int next_focus = layout_.close(pane_id);
     panes_.erase(pane_id);
     if (panes_.empty()) {
         DestroyWindow(window_);
         return;
     }
-    if (zoomed_id_ == pane_id) zoomed_id_ = 0;
+    if (panes_.size() == 1) broadcast_ = false;  // the next split must ask again
+    if (zoomed_id_ == pane_id) {
+        zoomed_id_ = 0;
+        if (mini_) leave_mini();
+    }
     if (active_id_ == pane_id) {
         active_id_ = 0;
         if (zoomed_id_) next_focus = zoomed_id_;
@@ -475,6 +522,7 @@ void App::close_pane(int pane_id) {
     }
     relayout();
     update_window_title();
+    update_look();
 }
 
 void App::set_active(int pane_id) {
@@ -491,7 +539,128 @@ void App::set_active(int pane_id) {
     update_window_title();
 }
 
+// The opposite of the maximized pane: the window gets as small as the active pane and stays on top.
+void App::shrink_to_pane() {
+    if (mini_) {
+        leave_mini();
+        return;
+    }
+    if (!active()) return;
+    big_place_ = window_place(window_);
+    RECT client;
+    GetClientRect(window_, &client);
+    big_area_ = {0, 0, static_cast<int>(client.right), static_cast<int>(client.bottom)};
+    PaneRect pane = layout_.rect_of(active_id_);
+    RECT area = {pane.left, pane.top, pane.right, pane.bottom};
+    MapWindowPoints(window_, nullptr, reinterpret_cast<POINT*>(&area), 2);
+    mini_ = placing_ = true;
+    mini_moved_ = mini_sized_ = false;
+    name_mini();
+    zoomed_id_ = panes_.size() > 1 ? active_id_ : 0;
+    fit_client_area(window_, area);
+    SavedRect saved;
+    if (load_mini_window(mini_port_, mini_pane_, saved)) {
+        mini_sized_ = saved.right - saved.left >= 50 && saved.bottom - saved.top >= 50;
+        RECT own;
+        GetWindowRect(window_, &own);
+        if (!mini_sized_) {
+            saved.right = saved.left + own.right - own.left;
+            saved.bottom = saved.top + own.bottom - own.top;
+        }
+        // Twice: a monitor with another scale changes the size on the way.
+        for (int i = 0; i < 2; i++) move_window(window_, {saved.left, saved.top, saved.right, saved.bottom});
+    }
+    placing_ = false;
+    relayout();
+    update_look();
+    update_window_title();
+}
+
+void App::leave_mini() {
+    if (!mini_) return;
+    if (window_drag_) end_window_drag();
+    remember_mini_place();
+    placing_ = true;
+    restore_window(window_, big_place_);
+    mini_ = placing_ = false;
+    zoomed_id_ = 0;
+    relayout();
+    update_look();
+    update_window_title();
+}
+
+// The small window can get another program: a COM port was opened or closed in it.
+void App::name_mini() {
+    Pane* pane = active();
+    if (!mini_ || !pane) return;
+    remember_mini_place();
+    mini_moved_ = false;
+    mini_port_ = pane->serial ? pane->serial_config.port : "";
+    mini_pane_ = pane->id;
+}
+
+// Only a place chosen by the user is saved; before that the window shrinks where the pane is.
+void App::remember_mini_place() {
+    if (!mini_ || !mini_moved_ || IsZoomed(window_) || IsIconic(window_)) return;
+    RECT rect;
+    GetWindowRect(window_, &rect);
+    if (mini_port_.empty() && !session_owner_) return;  // numbers of panes in the second window mean nothing
+    if (!mini_sized_) rect.right = rect.left, rect.bottom = rect.top;
+    save_mini_window(mini_port_, mini_pane_, {rect.left, rect.top, rect.right, rect.bottom});
+}
+
+int edges_of(int hit) {
+    switch (hit) {
+        case HTLEFT: return kDragLeft;
+        case HTRIGHT: return kDragRight;
+        case HTTOP: return kDragTop;
+        case HTBOTTOM: return kDragBottom;
+        case HTTOPLEFT: return kDragTop | kDragLeft;
+        case HTTOPRIGHT: return kDragTop | kDragRight;
+        case HTBOTTOMLEFT: return kDragBottom | kDragLeft;
+        case HTBOTTOMRIGHT: return kDragBottom | kDragRight;
+        default: return kDragMove;
+    }
+}
+
+// The small window is dragged by the terminal and not by Windows. Window managers watch for
+// the dragging by Windows and put the window into their zones after it.
+void App::start_window_drag(int hit) {
+    window_drag_ = hit;
+    window_drag_started_ = false;
+    GetCursorPos(&window_drag_from_);
+    GetWindowRect(window_, &window_drag_rect_);
+    SetCapture(window_);
+}
+
+void App::drag_window() {
+    POINT cursor;
+    GetCursorPos(&cursor);
+    long x_shift = cursor.x - window_drag_from_.x, y_shift = cursor.y - window_drag_from_.y;
+    if (!window_drag_started_ && std::abs(x_shift) < GetSystemMetrics(SM_CXDRAG) &&
+        std::abs(y_shift) < GetSystemMetrics(SM_CYDRAG)) return;  // a click, not a movement
+    window_drag_started_ = true;
+    const RECT& from = window_drag_rect_;
+    int edges = edges_of(window_drag_);
+    DragRect rect = dragged({from.left, from.top, from.right, from.bottom}, edges, x_shift, y_shift,
+                            GetSystemMetrics(SM_CXMINTRACK), GetSystemMetrics(SM_CYMINTRACK));
+    mini_moved_ = true;
+    if (edges != kDragMove) mini_sized_ = true;
+    user_moving_ = true;
+    move_window(window_, {rect.left, rect.top, rect.right, rect.bottom});
+    user_moving_ = false;
+}
+
+void App::end_window_drag() {
+    window_drag_ = 0;
+    if (GetCapture() == window_) ReleaseCapture();
+}
+
 void App::toggle_zoom() {
+    if (mini_) {
+        leave_mini();
+        return;
+    }
     zoomed_id_ = zoomed_id_ ? 0 : (panes_.size() > 1 ? active_id_ : 0);
     relayout();
     update_window_title();
@@ -503,14 +672,32 @@ void App::set_broadcast(bool enabled) {
     update_window_title();
 }
 
+// Typing in all panes is easy to start by accident, so it asks first. Enter cancels.
+void App::start_broadcast() {
+    if (broadcast_) return;
+    if (panes_.size() < 2) {
+        MessageBeep(MB_ICONWARNING);
+        return;
+    }
+    std::wstring question = text_of(Text::kConfirmBroadcast, {std::to_string(panes_.size())});
+    std::string ports;
+    for (auto& [pane_id, pane] : panes_)
+        if (pane->serial) ports += (ports.empty() ? "" : ", ") + pane->serial_config.port;
+    if (!ports.empty()) question += L"\n" + text_of(Text::kConfirmBroadcastPorts, {ports});
+    if (MessageBoxW(window_, question.c_str(), kAppName, MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) != IDOK) return;
+    // A program could exit while the question was open.
+    if (panes_.size() > 1) set_broadcast(true);
+}
+
 void App::relayout() {
+    if (placing_) return;
     RECT client;
     GetClientRect(window_, &client);
     if (client.right <= 0 || client.bottom <= 0) return;  // the window is minimized
     PaneRect area = {0, 0, static_cast<int>(client.right), static_cast<int>(client.bottom)};
     layout_.set_metrics(renderer_.scaled(13) + 10 * renderer_.cell_width(),
                         renderer_.title_height() + 2 * renderer_.cell_height(), renderer_.scaled(4));
-    layout_.arrange(area);
+    layout_.arrange(mini_ && zoomed_id_ ? big_area_ : area);  // hidden panes stay as in the big window
     session_dirty_ = true;
     for (auto& [pane_id, pane] : panes_) {
         if (zoomed_id_ && pane_id != zoomed_id_) continue;  // hidden panes keep their size
@@ -547,6 +734,7 @@ void App::open_serial_pane(int pane_id, const PaneRect& rect, const std::wstring
                            const SerialConfig& config) {
     std::unique_ptr<Pane> pane = make_pane(pane_id, rect, directory);
     pane->screen = std::make_unique<TerminalScreen>(1, 2, kScrollbackLines);
+    pane->screen->set_reflow(true);
     // Answers of the terminal to queries of the device are not sent: only Enter sends.
     pane->screen->on_send = [](const char*, size_t) {};
     pane->screen->on_bell = [] { MessageBeep(MB_OK); };
@@ -560,6 +748,7 @@ void App::open_serial_pane(int pane_id, const PaneRect& rect, const std::wstring
 
 // Opens the port in the pane or restarts it with new settings; the text stays.
 void App::start_serial(Pane& pane, const SerialConfig& config) {
+    note_port_closed(pane);
     if (pane.serial_config.port != config.port) {
         pane.log.close();
         pane.editor.set_history(load_sent_lines(config.port));
@@ -568,7 +757,10 @@ void App::start_serial(Pane& pane, const SerialConfig& config) {
     if (!config.write_log || pane.log.failed() || pane.serial_config.log_folder != config.log_folder) pane.log.close();
     pane.serial.reset();
     pane.serial_config = config;
+    pane.screen->set_wrap(config.wrap_lines);
     pane.serial_state = SerialState::kConnecting;
+    pane.was_connected = pane.port_lost = false;
+    update_look();
     pane.formatter = SerialFormatter(config.show_time);
     pane.serial = std::make_unique<SerialSession>(config, window_, pane.id);
 }
@@ -594,6 +786,7 @@ void App::open_port(const SerialConfig& config) {
         put_in_place(old_id, new_id);
     }
     save_serial_config(config);
+    name_mini();
     relayout();
     update_window_title();
 }
@@ -614,6 +807,7 @@ void App::put_in_place(int old_id, int new_id) {
 
 void App::close_port(Pane& pane) {
     save_sent_lines(pane.serial_config.port, pane.editor.history());
+    note_port_closed(pane);
     int old_id = pane.id, new_id = 0;
     if (pane.covered) {
         new_id = pane.covered->id;
@@ -626,8 +820,10 @@ void App::close_port(Pane& pane) {
         if (!open_pane(new_id, pane.rect, directory_of(pane), "")) return;
     }
     put_in_place(old_id, new_id);
+    name_mini();
     relayout();
     update_window_title();
+    update_look();
 }
 
 void App::open_last_port() {
@@ -681,6 +877,22 @@ void App::show_serial_text(Pane& pane, const SerialFormatter::Text& text) {
     }
 }
 
+// Only to the file, not to the screen.
+void App::add_to_log(Pane& pane, const std::string& note, const SYSTEMTIME& time) {
+    std::string text;
+    pane.formatter.add_log_note("--- " + note + " ---", date_text(time), time_text(time), text);
+    if (pane.serial_config.write_log) pane.log.append(pane.serial_config, text);
+}
+
+// Shows in the log how long the port was open.
+void App::note_port_closed(Pane& pane) {
+    if (!pane.serial || !pane.log.is_open()) return;
+    receive_serial(pane);  // what has come but is not shown yet
+    SYSTEMTIME now;
+    GetLocalTime(&now);
+    add_to_log(pane, translate(Text::kSerialClosed, {pane.serial_config.port}), now);
+}
+
 void App::add_serial_note(Pane& pane, const std::string& note, const char* color, const SYSTEMTIME& time) {
     SerialFormatter::Text text;
     pane.formatter.add_note(note, date_text(time), time_text(time), text);
@@ -700,12 +912,23 @@ void App::receive_serial(Pane& pane) {
             show_serial_text(pane, text);
             continue;
         }
+        if (event.kind == SerialEvent::Kind::kSilence) {
+            add_to_log(pane, translate(Text::kSerialSilence, {port, event.bytes}), event.time);
+            continue;
+        }
         std::string note;
         if (event.kind == SerialEvent::Kind::kNotSent) {
             note = translate(Text::kSerialNotSent, {port});
         } else {
             pane.serial_state = event.state;
             pane.serial_error = event.error;
+            // A manual reconnection is not a loss, so kReconnecting changes nothing.
+            if (event.state == SerialState::kConnected) {
+                pane.was_connected = true;
+                pane.port_lost = false;
+            } else if (event.state != SerialState::kReconnecting && event.state != SerialState::kConnecting) {
+                pane.port_lost = pane.was_connected;
+            }
             state_changed = true;
             note = event.state == SerialState::kConnected ? translate(Text::kSerialConnected, {describe(pane.serial_config)})
                                                           : to_utf8(title_of(pane));
@@ -714,6 +937,7 @@ void App::receive_serial(Pane& pane) {
     }
     repaint(pane);
     if (state_changed && pane.id == active_id_) update_window_title();
+    if (state_changed) update_look();
     if (GetTickCount64() - last_paint_ >= kFrameMs) UpdateWindow(window_);
 }
 
@@ -799,9 +1023,9 @@ void App::save_session() {
     if (!session_owner_ || panes_.empty() || !session_enabled()) return;
     SavedSession session;
     session.command = to_utf8(command_);
-    WINDOWPLACEMENT placement = {};
-    placement.length = sizeof(placement);
-    if (GetWindowPlacement(window_, &placement)) {
+    // The next start opens the big window with all panes.
+    WINDOWPLACEMENT placement = mini_ ? big_place_.placement : window_place(window_).placement;
+    if (placement.rcNormalPosition.right > placement.rcNormalPosition.left) {
         const RECT& normal = placement.rcNormalPosition;
         session.left = normal.left;
         session.top = normal.top;
@@ -1005,6 +1229,7 @@ bool App::application_key(WPARAM key, bool control, bool shift, bool alt) {
             case 'E': split(SplitKind::kLeftRight); return true;
             case 'W': close_port_or_pane(); return true;
             case 'X': toggle_zoom(); return true;
+            case 'M': shrink_to_pane(); return true;
             case 'C': copy(); return true;
             case 'S': open_last_port(); return true;
             case 'R': if (!pane->serial) return false; reconnect_port(*pane); return true;
@@ -1017,11 +1242,11 @@ bool App::application_key(WPARAM key, bool control, bool shift, bool alt) {
     if (alt && !control && !shift) {
         if (is_arrow) {
             int target = layout_.neighbour(active_id_, direction);
-            if (target && zoomed_id_) toggle_zoom();
+            if (target && (zoomed_id_ || mini_)) toggle_zoom();
             if (target) set_active(target);
             return true;
         }
-        if (key == 'A') { set_broadcast(true); return true; }
+        if (key == 'A') { start_broadcast(); return true; }
         if (key == 'O') { set_broadcast(false); return true; }
     }
     if (shift && !control && !alt) {
@@ -1219,8 +1444,9 @@ void App::show_menu(int x_pos, int y_pos) {
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, kMenuSplitTopBottom, (text_of(Text::kMenuSplitTopBottom) + L"\tCtrl+Shift+O").c_str());
     AppendMenuW(menu, MF_STRING, kMenuSplitLeftRight, (text_of(Text::kMenuSplitLeftRight) + L"\tCtrl+Shift+E").c_str());
-    AppendMenuW(menu, MF_STRING | (zoomed_id_ ? MF_CHECKED : 0), kMenuZoom, (text_of(Text::kMenuZoom) + L"\tCtrl+Shift+X").c_str());
-    AppendMenuW(menu, MF_STRING | (broadcast_ ? MF_CHECKED : 0), kMenuBroadcast,
+    AppendMenuW(menu, MF_STRING | (zoomed_id_ && !mini_ ? MF_CHECKED : 0), kMenuZoom, (text_of(Text::kMenuZoom) + L"\tCtrl+Shift+X").c_str());
+    AppendMenuW(menu, MF_STRING | (mini_ ? MF_CHECKED : 0), kMenuMini, (text_of(Text::kMenuMini) + L"\tCtrl+Shift+M").c_str());
+    AppendMenuW(menu, MF_STRING | (broadcast_ ? MF_CHECKED : 0) | (broadcast_ || panes_.size() > 1 ? 0 : MF_GRAYED), kMenuBroadcast,
                 (text_of(Text::kMenuBroadcast) + (broadcast_ ? L"\tAlt+O" : L"\tAlt+A")).c_str());
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, kMenuClose,
@@ -1239,6 +1465,26 @@ void App::show_menu(int x_pos, int y_pos) {
                 text_of(Text::kMenuLanguage).c_str());
     InsertMenuW(menu, kMenuClose, MF_BYCOMMAND | MF_STRING | (session_enabled() ? MF_CHECKED : 0), kMenuSession,
                 text_of(Text::kMenuSession).c_str());
+    WindowLook look = look_;
+    UINT look_state = look.on_top || mini_ ? MF_ENABLED : MF_GRAYED;
+    HMENU look_menu = CreatePopupMenu();
+    AppendMenuW(look_menu, MF_STRING | (look.on_top ? MF_CHECKED : 0), kMenuOnTop, text_of(Text::kMenuOnTop).c_str());
+    AppendMenuW(look_menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(look_menu, MF_STRING | MF_GRAYED, 0, text_of(Text::kMenuInactive).c_str());
+    constexpr UINT opacity_count = sizeof(kOpacities) / sizeof(kOpacities[0]);
+    for (UINT i = 0; i < opacity_count; i++) {
+        AppendMenuW(look_menu, MF_STRING | look_state, kMenuOpacityFirst + i, (std::to_wstring(kOpacities[i]) + L" %").c_str());
+        if (kOpacities[i] == look.inactive_opacity)
+            CheckMenuRadioItem(look_menu, kMenuOpacityFirst + i, kMenuOpacityFirst + i, kMenuOpacityFirst + i, MF_BYCOMMAND);
+    }
+    AppendMenuW(look_menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(look_menu, MF_STRING | look_state | (look.bright_on_loss ? MF_CHECKED : 0), kMenuBrightOnLoss,
+                text_of(Text::kMenuBrightOnLoss).c_str());
+    AppendMenuW(look_menu, MF_STRING | (look.bright_on_loss ? look_state : MF_GRAYED) | (look.fade_after_return ? MF_CHECKED : 0),
+                kMenuFadeAfterReturn, text_of(Text::kMenuFadeAfterReturn).c_str());
+    InsertMenuW(menu, kMenuSession, MF_BYCOMMAND | MF_POPUP, reinterpret_cast<UINT_PTR>(look_menu),
+                text_of(Text::kMenuLook).c_str());
+    InsertMenuW(menu, kMenuClose, MF_BYCOMMAND | MF_STRING, kMenuKeys, text_of(Text::kMenuKeys).c_str());
     HMENU serial_menu = CreatePopupMenu();
     std::vector<SerialPort> ports = available_serial_ports();
     std::string last_port = last_serial_port();
@@ -1256,6 +1502,9 @@ void App::show_menu(int x_pos, int y_pos) {
         AppendMenuW(serial_menu, MF_STRING | (open ? MF_CHECKED : 0), kMenuSerialFirst + i, name.c_str());
     }
     if (!ports.empty()) AppendMenuW(serial_menu, MF_SEPARATOR, 0, nullptr);
+    if (active()->serial)
+        AppendMenuW(serial_menu, MF_STRING | (active()->serial_config.wrap_lines ? MF_CHECKED : 0), kMenuSerialWrap,
+                    text_of(Text::kMenuSerialWrap).c_str());
     AppendMenuW(serial_menu, MF_STRING, kMenuSerialSettings, text_of(Text::kMenuSerialSettings).c_str());
     InsertMenuW(menu, kMenuSplitTopBottom, MF_BYCOMMAND | MF_POPUP, reinterpret_cast<UINT_PTR>(serial_menu),
                 text_of(Text::kMenuSerial).c_str());
@@ -1269,16 +1518,37 @@ void App::show_menu(int x_pos, int y_pos) {
         choose_language(languages[chosen - kMenuLanguageFirst].code);
     if (chosen >= kMenuSerialFirst && chosen - kMenuSerialFirst < ports.size())
         open_port(load_serial_config(ports[chosen - kMenuSerialFirst].name));
+    if (chosen >= kMenuOpacityFirst && chosen - kMenuOpacityFirst < opacity_count) {
+        look.inactive_opacity = kOpacities[chosen - kMenuOpacityFirst];
+        change_look(look);
+    }
     switch (chosen) {
         case kMenuSerialLast: open_last_port(); break;
         case kMenuSerialReconnect: if (active()->serial) reconnect_port(*active()); break;
         case kMenuSerialSettings: edit_port(); break;
+        case kMenuSerialWrap: {
+            Pane* pane = active();
+            if (!pane->serial) break;
+            pane->serial_config.wrap_lines = !pane->serial_config.wrap_lines;
+            pane->screen->set_wrap(pane->serial_config.wrap_lines);
+            save_serial_config(pane->serial_config);
+            repaint(*pane);
+            break;
+        }
         case kMenuCopy: copy(); break;
         case kMenuPaste: paste(); break;
         case kMenuSplitTopBottom: split(SplitKind::kTopBottom); break;
         case kMenuSplitLeftRight: split(SplitKind::kLeftRight); break;
         case kMenuZoom: toggle_zoom(); break;
-        case kMenuBroadcast: set_broadcast(!broadcast_); break;
+        case kMenuMini: shrink_to_pane(); break;
+        case kMenuBroadcast:
+            if (broadcast_) set_broadcast(false);
+            else start_broadcast();
+            break;
+        case kMenuKeys: show_keys(window_); break;
+        case kMenuOnTop: look.on_top = !look.on_top; change_look(look); break;
+        case kMenuBrightOnLoss: look.bright_on_loss = !look.bright_on_loss; change_look(look); break;
+        case kMenuFadeAfterReturn: look.fade_after_return = !look.fade_after_return; change_look(look); break;
         case kMenuClose: close_port_or_pane(); break;
         case kMenuSession:
             enable_session(!session_enabled());
@@ -1402,9 +1672,24 @@ void App::update_window_title() {
     if (!pane) return;
     std::wstring title = title_of(*pane);
     title += std::wstring(L" - ") + kAppName + L" " + kVersion + L" " + kPlatform;
-    if (zoomed_id_) title += L" [" + text_of(Text::kTitleZoomed, {std::to_string(panes_.size())}) + L"]";
+    if (zoomed_id_ && !mini_) title += L" [" + text_of(Text::kTitleZoomed, {std::to_string(panes_.size())}) + L"]";
     if (broadcast_) title += L" [" + text_of(Text::kTitleBroadcast) + L"]";
     SetWindowTextW(window_, title.c_str());
+}
+
+void App::update_look() {
+    bool lost = false;
+    for (auto& [pane_id, pane] : panes_) lost = lost || pane->port_lost;
+    WindowLook look = look_;
+    look.on_top = look.on_top || mini_;
+    shown_opacity_ = opacity_.update(look, app_active_, lost);
+    apply_window_look(window_, look, shown_opacity_);
+}
+
+void App::change_look(const WindowLook& look) {
+    look_ = look;
+    save_window_look(look_);
+    update_look();
 }
 
 UINT App::window_dpi() const {
@@ -1436,6 +1721,16 @@ LRESULT App::handle(UINT message, WPARAM wide, LPARAM low) {
         case WM_PAINT: paint(); return 0;
         case WM_ERASEBKGND: return 1;
         case WM_SIZE: if (wide != SIZE_MINIMIZED) relayout(); return 0;
+        // "Move" and "Size" of the system menu, with the keyboard.
+        case WM_ENTERSIZEMOVE: user_moving_ = true; return 0;
+        case WM_EXITSIZEMOVE:
+            user_moving_ = false;
+            if (mini_) mini_moved_ = mini_sized_ = true;
+            return 0;
+        case WM_ACTIVATEAPP:
+            app_active_ = wide != 0;
+            update_look();
+            break;
         case WM_SETFOCUS:
         case WM_KILLFOCUS:
             focused_ = message == WM_SETFOCUS;
@@ -1453,12 +1748,40 @@ LRESULT App::handle(UINT message, WPARAM wide, LPARAM low) {
             break;
         case WM_LBUTTONDOWN: mouse_down(x_pos, y_pos, false); return 0;
         case WM_LBUTTONDBLCLK: mouse_down(x_pos, y_pos, true); return 0;
-        case WM_LBUTTONUP: mouse_up(x_pos, y_pos); return 0;
+        case WM_LBUTTONUP:
+            if (window_drag_) end_window_drag();
+            else mouse_up(x_pos, y_pos);
+            return 0;
+        case WM_NCLBUTTONDOWN:
+            if (!mini_ || IsZoomed(window_) || (wide != HTCAPTION && edges_of(static_cast<int>(wide)) == kDragMove)) break;
+            start_window_drag(static_cast<int>(wide));
+            return 0;
+        case WM_WINDOWPOSCHANGING: {
+            constexpr UINT kStateChanged = 0x8000;  // minimized, maximized or restored
+            auto* position = reinterpret_cast<WINDOWPOS*>(low);
+            if (mini_ && !placing_ && !user_moving_ && !(position->flags & kStateChanged) && !IsIconic(window_) &&
+                !IsZoomed(window_)) position->flags |= SWP_NOMOVE | SWP_NOSIZE;
+            break;
+        }
+        case WM_DISPLAYCHANGE:
+            // Windows could not move the small window from a disconnected monitor, so it is done here.
+            if (mini_ && !IsIconic(window_) && !IsZoomed(window_)) {
+                RECT rect;
+                GetWindowRect(window_, &rect);
+                user_moving_ = true;
+                move_window(window_, rect);
+                user_moving_ = false;
+            }
+            break;
         case WM_MBUTTONDOWN: middle_click(x_pos, y_pos); return 0;
         case WM_MBUTTONDBLCLK: middle_click(x_pos, y_pos); return 0;
-        case WM_MOUSEMOVE: mouse_move(x_pos, y_pos); return 0;
+        case WM_MOUSEMOVE:
+            if (window_drag_) drag_window();
+            else mouse_move(x_pos, y_pos);
+            return 0;
         case WM_CAPTURECHANGED:
             if (reinterpret_cast<HWND>(low) != window_) {
+                window_drag_ = 0;
                 drag_ = Drag::kNone;
                 drag_node_ = nullptr;
                 KillTimer(window_, kSelectionTimer);
@@ -1496,7 +1819,8 @@ LRESULT App::handle(UINT message, WPARAM wide, LPARAM low) {
                 Pane* pane = find(zoomed_id_ ? zoomed_id_ : layout_.pane_at(point.x, point.y));
                 const wchar_t* shape = IDC_ARROW;
                 if (node) shape = node->kind == SplitKind::kLeftRight ? IDC_SIZEWE : IDC_SIZENS;
-                else if (pane && over_text(*pane, point.x, point.y)) shape = IDC_IBEAM;
+                // The I-beam inverts the background, so on a gray half-transparent window it cannot be seen.
+                else if (shown_opacity_ == 100 && pane && over_text(*pane, point.x, point.y)) shape = IDC_IBEAM;
                 SetCursor(LoadCursorW(nullptr, shape));
                 return TRUE;
             }
@@ -1504,8 +1828,15 @@ LRESULT App::handle(UINT message, WPARAM wide, LPARAM low) {
         case WM_DPICHANGED: {
             renderer_.set_scale(HIWORD(wide), font_points_);
             const RECT* suggested = reinterpret_cast<const RECT*>(low);
+            bool was_moving = user_moving_;
+            user_moving_ = true;
             SetWindowPos(window_, nullptr, suggested->left, suggested->top, suggested->right - suggested->left,
                          suggested->bottom - suggested->top, SWP_NOZORDER | SWP_NOACTIVATE);
+            user_moving_ = was_moving;
+            if (window_drag_) {  // the size has changed: continue from here
+                GetCursorPos(&window_drag_from_);
+                GetWindowRect(window_, &window_drag_rect_);
+            }
             relayout();
             return 0;
         }
@@ -1518,10 +1849,15 @@ LRESULT App::handle(UINT message, WPARAM wide, LPARAM low) {
             DestroyWindow(window_);
             return 0;
         case WM_ENDSESSION:
-            if (wide) save_session();
+            if (wide) {
+                save_session();
+                remember_mini_place();
+            }
             return 0;
         case WM_DESTROY:
+            remember_mini_place();
             release_session();
+            for (auto& [pane_id, pane] : panes_) note_port_closed(*pane);
             panes_.clear();
             release_buffer();
             PostQuitMessage(0);
@@ -1551,6 +1887,8 @@ bool App::create(const std::wstring& command, int show) {
     renderer_.set_scale(dpi, font_points_);
     SetWindowPos(window_, nullptr, 0, 0, MulDiv(1000, dpi, 96), MulDiv(640, dpi, 96),
                  SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    look_ = load_window_look();
+    update_look();
     // Only one window works with the session; the others start empty and do not overwrite it.
     session_owner_ = CreateMutexW(nullptr, FALSE, L"Local\\WinTerminatorSession");
     if (GetLastError() == ERROR_ALREADY_EXISTS) release_session();
@@ -1562,6 +1900,7 @@ bool App::create(const std::wstring& command, int show) {
         SetTimer(window_, kSessionTimer, kSessionSaveMs, nullptr);
         return true;
     }
+    if (session_owner_) forget_mini_windows();
     int first_id = next_id_++;
     layout_.set_root(first_id);
     relayout();

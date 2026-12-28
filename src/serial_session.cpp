@@ -15,6 +15,8 @@
 namespace {
 constexpr DWORD kRetryMs = 1000;
 constexpr DWORD kCheckMs = 1000;  // how often a silent port is checked
+constexpr ULONGLONG kOldDataMs = 500;  // what comes within this time after opening was sent before it
+constexpr ULONGLONG kSilenceMs = 30000;  // no data for this long after opening: write the port state to the log
 constexpr DWORD kWriteTimeoutMs = 3000;
 constexpr ULONGLONG kQuietMs = 3000;  // at first the port may still be held by the driver or by our old session
 constexpr size_t kEventLimit = 4 * 1024 * 1024;
@@ -41,10 +43,10 @@ bool configure(HANDLE port, const SerialConfig& config) {
     settings.fBinary = TRUE;
     settings.fParity = config.parity != 'N';
     settings.fOutxCtsFlow = hardware;
-    settings.fRtsControl = hardware ? RTS_CONTROL_HANDSHAKE : RTS_CONTROL_ENABLE;
+    settings.fRtsControl = hardware ? RTS_CONTROL_HANDSHAKE : config.rts ? RTS_CONTROL_ENABLE : RTS_CONTROL_DISABLE;
     settings.fOutxDsrFlow = FALSE;
     settings.fDsrSensitivity = FALSE;
-    settings.fDtrControl = DTR_CONTROL_ENABLE;
+    settings.fDtrControl = config.dtr ? DTR_CONTROL_ENABLE : DTR_CONTROL_DISABLE;
     settings.fOutX = settings.fInX = software;
     settings.XonChar = 0x11;
     settings.XoffChar = 0x13;
@@ -77,6 +79,8 @@ struct SerialSession::Shared {
     // Used only by the thread.
     SerialState reported = SerialState::kConnecting;
     ULONGLONG quiet_since = 0;
+    bool waiting_for_data = true;  // nothing has come yet and the log has no note about it
+    bool opened_by_user = true;  // not by itself after a loss: then the first lines of the board are needed
 
     ~Shared() {
         CloseHandle(stop_event);
@@ -133,17 +137,21 @@ struct SerialSession::Shared {
                 CloseHandle(port);
             }
             if (!error) {
-                take_reconnect_request();
+                if (take_reconnect_request()) opened_by_user = true;
+                bool drop_old_data = config.clear_buffer && opened_by_user;
+                if (drop_old_data) PurgeComm(port, PURGE_RXCLEAR | PURGE_RXABORT);
+                opened_by_user = false;
                 {
                     std::lock_guard<std::mutex> lock(mutex);
                     input.clear();
                 }
                 report(SerialState::kConnected);
-                serve(port);
+                serve(port, drop_old_data);
                 CloseHandle(port);
                 if (stopping()) return;
                 quiet_since = GetTickCount64();
                 if (take_reconnect_request()) {
+                    opened_by_user = true;
                     report(SerialState::kReconnecting);
                     continue;
                 }
@@ -160,13 +168,15 @@ struct SerialSession::Shared {
     }
 
     // Returns when the port is lost, on a reconnection request or when stopping.
-    void serve(HANDLE port) {
+    void serve(HANDLE port, bool drop_old_data) {
         bool was_present = device_present(config.port);
         std::string received(kReadPortion, '\0'), sending;
         OVERLAPPED reading = {}, writing = {};
         reading.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         writing.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         bool read_pending = false, write_pending = false;
+        ULONGLONG opened = GetTickCount64();
+        DWORD all_errors = 0;
         for (;;) {
             if (!read_pending) {
                 if (!wait_for_space()) break;
@@ -212,7 +222,9 @@ struct SerialSession::Shared {
             if (WaitForSingleObject(reading.hEvent, 0) == WAIT_OBJECT_0) {
                 read_pending = false;
                 if (!GetOverlappedResult(port, &reading, &amount, FALSE)) break;
+                if (amount && drop_old_data && GetTickCount64() - opened < kOldDataMs) continue;
                 if (amount) {
+                    waiting_for_data = false;
                     add_event({SerialEvent::Kind::kBytes, reported, 0, received.substr(0, amount), {}});
                     continue;
                 }
@@ -223,6 +235,15 @@ struct SerialSession::Shared {
             DWORD errors = 0;
             COMSTAT status;
             if (!ClearCommError(port, &errors, &status)) break;
+            all_errors |= errors;
+            if (config.log_silence && waiting_for_data && GetTickCount64() - opened >= kSilenceMs) {
+                waiting_for_data = false;
+                DWORD lines = 0;
+                GetCommModemStatus(port, &lines);
+                add_event({SerialEvent::Kind::kSilence, reported, 0,
+                           std::to_string(kSilenceMs / 1000) + " s, bytes in the driver: " + std::to_string(status.cbInQue) +
+                               ", errors: " + std::to_string(all_errors) + ", modem lines: " + std::to_string(lines), {}});
+            }
             if (was_present && !device_present(config.port)) break;
         }
         // The buffers must stay alive until the driver has finished with them.

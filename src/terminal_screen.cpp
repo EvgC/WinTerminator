@@ -3,9 +3,12 @@
 #include "terminal_screen.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
 
 namespace {
+constexpr int kMinWrapColumns = 20;  // in a narrower pane the text would take too many rows
+constexpr int kUnwrappedColumns = 500;  // longer lines are wrapped even without wrapping
 constexpr uint32_t kWideRightHalf = 0xFFFFFFFFu;  // libvterm marks the right half this way
 
 const uint8_t kPalette[16][3] = {
@@ -41,7 +44,7 @@ void append_utf8(uint32_t code_point, std::string& output) {
 }
 
 TerminalScreen::TerminalScreen(int rows, int columns, size_t max_scrollback)
-    : rows_(rows), columns_(columns), max_scrollback_(max_scrollback) {
+    : rows_(rows), columns_(columns), view_columns_(columns), max_scrollback_(max_scrollback) {
     vterm_ = vterm_new(rows, columns);
     vterm_set_utf8(vterm_, 1);
     vterm_output_set_callback(vterm_, handle_output, this);
@@ -79,12 +82,149 @@ void TerminalScreen::feed(const char* bytes, size_t length) {
 void TerminalScreen::resize(int rows, int columns) {
     rows = std::max(rows, 1);
     columns = std::max(columns, 2);
+    if (rows == rows_ && columns == view_columns_) return;
+    view_columns_ = columns;
+    clear_selection();
+    columns = text_width(columns);
     if (rows == rows_ && columns == columns_) return;
+    if (reflow_ && columns != columns_ && !alternate_screen_) {
+        rewrap(rows, columns);
+        return;
+    }
     rows_ = rows;
     columns_ = columns;
     vterm_set_size(vterm_, rows, columns);
     vterm_screen_flush_damage(screen_);
+}
+
+int TerminalScreen::text_width(int view_columns) const {
+    return reflow_ ? std::max(view_columns, wrap_ ? kMinWrapColumns : kUnwrappedColumns) : view_columns;
+}
+
+void TerminalScreen::set_wrap(bool wrap) {
+    wrap_ = wrap;
+    int columns = text_width(view_columns_);
+    if (columns != columns_ && !alternate_screen_) rewrap(rows_, columns);
+}
+
+void TerminalScreen::trim_blank_tail(Cells& cells) {
+    while (!cells.empty()) {
+        const Cell& last = cells.back();
+        if (last.chars[0] || last.width != 1 || last.flags || last.background != kDefaultColor) break;
+        cells.pop_back();
+    }
+}
+
+// The same text and colors as bytes for the terminal.
+std::string TerminalScreen::as_input(const Cells& cells) {
+    std::string output;
+    const Cell plain;
+    const Cell* style = &plain;
+    auto add_color = [&](const char* kind, uint32_t color) {
+        if (color == kDefaultColor) return;
+        output += std::string(";") + kind + ";2;" + std::to_string(color & 0xFF) + ";" +
+                  std::to_string((color >> 8) & 0xFF) + ";" + std::to_string((color >> 16) & 0xFF);
+    };
+    for (const Cell& cell : cells) {
+        if (cell.width == 0) continue;
+        if (cell.flags != style->flags || cell.foreground != style->foreground || cell.background != style->background) {
+            output += "\x1b[0";
+            const char* const kCodes[] = {";1", ";3", ";4", ";9", ";7", ";8"};  // in the order of CellFlags
+            for (int i = 0; i < 6; i++)
+                if (cell.flags & (1 << i)) output += kCodes[i];
+            add_color("38", cell.foreground);
+            add_color("48", cell.background);
+            output += "m";
+            style = &cell;
+        }
+        append_utf8(cell.chars[0] ? cell.chars[0] : ' ', output);
+        for (int i = 1; i < 3 && cell.chars[i]; i++) append_utf8(cell.chars[i], output);
+    }
+    if (style != &plain) output += "\x1b[0m";
+    return output;
+}
+
+void TerminalScreen::rewrap(int rows, int columns) {
+    // 1. Join the rows into whole lines. The rows below the cursor are taken only if there is text.
+    int64_t end = live_top() + cursor().row + 1;
+    Cells cells;
+    for (int64_t line = live_top() + rows_ - 1; line >= end; line--) {
+        read_row(line, columns_, cells);
+        trim_blank_tail(cells);
+        if (!cells.empty()) end = line + 1;
+    }
+    std::vector<Cells> lines;
+    size_t view_line = 0;  // the line at the top of the view
+    for (int64_t line = first_line(); line < end; line++) {
+        size_t row_width = static_cast<size_t>(columns_);
+        if (line < live_top()) {
+            const ScrollbackLine& stored = scrollback_[static_cast<size_t>(line - evicted_)];
+            cells = stored.cells;
+            row_width = static_cast<size_t>(stored.width);
+        } else {
+            read_row(line, columns_, cells);
+        }
+        bool wrapped = line + 1 < end && is_continuation(line + 1);
+        if (wrapped) cells.resize(std::max(cells.size(), row_width));
+        bool joined = !lines.empty() && line > first_line() && is_continuation(line);
+        // A wide character did not fit into the previous row and left an empty cell there.
+        if (joined && !cells.empty() && cells[0].width == 2 && !lines.back().empty() && !lines.back().back().chars[0] &&
+            lines.back().back().width == 1)
+            lines.back().pop_back();
+        if (joined)
+            lines.back().insert(lines.back().end(), cells.begin(), cells.end());
+        else
+            lines.push_back(cells);
+        if (!wrapped) trim_blank_tail(lines.back());
+        if (line == view_top()) view_line = lines.size() - 1;
+    }
+
+    // 2. Start with an empty screen of the new size.
+    size_t old_limit = max_scrollback_;
+    max_scrollback_ = SIZE_MAX;  // more rows than usual are allowed: a narrow pane must not lose the text
+    bool scrolled = scroll_offset_ > 0;
+    scroll_offset_ = 0;
+    bool was_frozen = scrollback_frozen_;
+    scrollback_frozen_ = true;
+    rows_ = rows;
+    columns_ = columns;
+    vterm_set_size(vterm_, rows, columns);
+    const std::string kReset = "\x1b[0m\x1b[r\x1b[?7h\x1b[4l\x1b[2J\x1b[H";
+    feed(kReset.data(), kReset.size());
+    scrollback_frozen_ = was_frozen;
+    scrollback_.clear();
+
+    // 3. The last lines, enough to fill the screen, are printed again; the others go straight to the scrollback.
+    size_t printed_from = lines.size(), printed_rows = 0;
+    while (printed_from > 0 && printed_rows < static_cast<size_t>(rows)) {
+        printed_from--;
+        printed_rows += 1 + (lines[printed_from].empty() ? 0 : (lines[printed_from].size() - 1) / static_cast<size_t>(columns));
+    }
+    std::vector<int64_t> line_starts;  // for the lines that go straight to the scrollback
+    for (size_t i = 0; i < printed_from; i++) {
+        line_starts.push_back(live_top());
+        const Cells& text = lines[i];
+        size_t from = 0;
+        do {
+            size_t to = std::min(from + static_cast<size_t>(columns), text.size());
+            if (to < text.size() && text[to].width == 0 && to > from + 1) to--;  // do not cut a wide character
+            ScrollbackLine row;
+            row.cells.assign(text.begin() + static_cast<std::ptrdiff_t>(from), text.begin() + static_cast<std::ptrdiff_t>(to));
+            row.continuation = from > 0;
+            row.width = static_cast<int>(to - from == static_cast<size_t>(columns) || to == text.size() ? columns : to - from);
+            scrollback_.push_back(std::move(row));
+            from = to;
+        } while (from < text.size());
+    }
+    for (size_t i = printed_from; i < lines.size(); i++) {
+        std::string text = as_input(lines[i]);
+        if (i + 1 < lines.size()) text += "\r\n";
+        feed(text.data(), text.size());
+    }
+    max_scrollback_ = old_limit;
     clear_selection();
+    skip_prompt_lines();
+    if (scrolled) scroll_to(static_cast<int>(live_top() - (view_line < line_starts.size() ? line_starts[view_line] : live_top())));
 }
 
 void TerminalScreen::scroll_by(int lines_up) { scroll_to(scroll_offset_ + lines_up); }
@@ -117,7 +257,13 @@ Cell TerminalScreen::convert(const VTermScreenCell& source) {
 }
 
 void TerminalScreen::read_line(int64_t line, std::vector<Cell>& cells) const {
-    cells.assign(columns_, Cell{});
+    read_row(line, view_columns_, cells);
+    if (view_columns_ < columns_ && cells.back().width == 2) cells.back() = Cell{};  // half of it is hidden
+}
+
+// Always returns exactly the given number of cells.
+void TerminalScreen::read_row(int64_t line, int columns, Cells& cells) const {
+    cells.assign(static_cast<size_t>(columns), Cell{});
     if (line < first_line()) return;
     if (line < live_top()) {
         const std::vector<Cell>& stored = scrollback_[static_cast<size_t>(line - evicted_)].cells;
@@ -126,7 +272,7 @@ void TerminalScreen::read_line(int64_t line, std::vector<Cell>& cells) const {
     }
     int row = static_cast<int>(line - live_top());
     if (row >= rows_) return;
-    for (int column = 0; column < columns_; column++) {
+    for (int column = 0; column < std::min(columns, columns_); column++) {
         VTermScreenCell source;
         if (!vterm_screen_get_cell(screen_, VTermPos{row, column}, &source)) continue;
         cells[column] = convert(source);
@@ -140,6 +286,7 @@ int TerminalScreen::handle_push_line(int columns, const VTermScreenCell* cells, 
     if (self->max_scrollback_ == 0 || self->scrollback_frozen_) return 1;
     ScrollbackLine line;
     line.continuation = continuation;
+    line.width = columns;
     line.cells.reserve(columns);
     for (int column = 0; column < columns; column++) {
         Cell cell = convert(cells[column]);
@@ -148,11 +295,7 @@ int TerminalScreen::handle_push_line(int columns, const VTermScreenCell* cells, 
         line.cells.push_back(cell);
     }
     // Do not store the empty tail of a line: saves memory.
-    while (!line.cells.empty()) {
-        const Cell& last = line.cells.back();
-        if (last.chars[0] || last.width != 1 || last.flags || last.background != kDefaultColor) break;
-        line.cells.pop_back();
-    }
+    trim_blank_tail(line.cells);
     line.cells.shrink_to_fit();
     self->scrollback_.push_back(std::move(line));
     if (self->scroll_offset_ > 0) self->scroll_offset_++;  // the view stays in place
@@ -220,7 +363,7 @@ void TerminalScreen::select(TextPosition anchor, TextPosition head) {
 
 void TerminalScreen::select_word(TextPosition position) {
     std::vector<Cell> cells;
-    read_line(position.line, cells);
+    read_row(position.line, columns_, cells);
     int column = std::clamp(position.column, 0, columns_ - 1);
     auto in_word = [&](int index) {
         if (cells[index].width == 0 && index > 0) index--;
@@ -250,7 +393,7 @@ bool TerminalScreen::is_continuation(int64_t line) const {
 
 void TerminalScreen::append_line_text(int64_t line, int from, int to, bool trim, std::string& output) const {
     std::vector<Cell> cells;
-    read_line(line, cells);
+    read_row(line, columns_, cells);
     std::string text;
     size_t significant = 0;
     for (int column = from; column <= to && column < columns_; column++) {

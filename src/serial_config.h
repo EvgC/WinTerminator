@@ -18,6 +18,10 @@ struct SerialConfig {
     bool show_time = true;
     bool show_sent = true;
     bool write_log = true;
+    bool dtr = true, rts = true;  // the lines are on while the port is open
+    bool wrap_lines = false;
+    bool clear_buffer = false;  // drop what has come before the port was opened
+    bool log_silence = false;  // note in the log if nothing comes after opening
     std::string log_folder;  // UTF-8; empty = Documents\WinTerminator
 };
 
@@ -46,6 +50,7 @@ public:
     // date is "2026-12-28", time is "00:41:16.123": the moment when the bytes were received.
     void add_bytes(const std::string& bytes, const std::string& date, const std::string& time, Text& output);
     // A line of the terminal itself: sent text, connection state.
+    void add_log_note(const std::string& note, const std::string& date, const std::string& time, std::string& log);
     void add_note(const std::string& note, const std::string& date, const std::string& time, Text& output);
 
 private:

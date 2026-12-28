@@ -13,7 +13,7 @@
 enum class SerialState { kConnecting, kConnected, kReconnecting, kAbsent, kBusy, kFailed };
 
 struct SerialEvent {
-    enum class Kind { kState, kBytes, kNotSent };
+    enum class Kind { kState, kBytes, kNotSent, kSilence };  // kSilence: details in bytes, only for the log
     Kind kind;
     SerialState state;
     DWORD error;  // for kFailed
@@ -56,6 +56,7 @@ public:
     bool append(const SerialConfig& config, const std::string& text);
     void close();
     bool failed() const { return failed_; }
+    bool is_open() const { return file_ != INVALID_HANDLE_VALUE; }
 
 private:
     HANDLE file_ = INVALID_HANDLE_VALUE;

@@ -10,7 +10,7 @@ for %%f in (%VTERM%\src\*.c) do python -m ziglang cc -target x86_64-windows-gnu 
 setlocal enabledelayedexpansion
 set OBJS=
 for %%f in (build\*.o) do set OBJS=!OBJS! %%f
-python -m ziglang c++ -target x86_64-windows-gnu -O2 -std=c++17 -DNDEBUG -DUNICODE -D_UNICODE -DNOMINMAX -I%VTERM%\include src\main.cpp src\renderer.cpp src\conpty_session.cpp src\serial_session.cpp src\serial_dialog.cpp src\serial_config.cpp src\line_editor.cpp src\process_directory.cpp src\language.cpp src\settings.cpp src\session.cpp src\layout.cpp src\terminal_screen.cpp %OBJS% build\app.res -s -Wl,--subsystem,windows -lgdi32 -luser32 -lsetupapi -ladvapi32 -lshell32 -lole32 -o build\WinTerminator.exe || exit /b 1
+python -m ziglang c++ -target x86_64-windows-gnu -O2 -std=c++17 -DNDEBUG -DUNICODE -D_UNICODE -DNOMINMAX -I%VTERM%\include src\main.cpp src\window_look.cpp src\window_effects.cpp src\keys_dialog.cpp src\renderer.cpp src\conpty_session.cpp src\serial_session.cpp src\serial_dialog.cpp src\serial_config.cpp src\line_editor.cpp src\process_directory.cpp src\language.cpp src\settings.cpp src\session.cpp src\layout.cpp src\terminal_screen.cpp %OBJS% build\app.res -s -Wl,--subsystem,windows -lgdi32 -luser32 -lsetupapi -ladvapi32 -lshell32 -lole32 -o build\WinTerminator.exe || exit /b 1
 if not exist build\lang mkdir build\lang
 copy /y lang\*.lang build\lang >nul || exit /b 1
 echo build\WinTerminator.exe

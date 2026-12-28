@@ -50,8 +50,12 @@ public:
 
     void feed(const char* bytes, size_t length);
     void resize(int rows, int columns);
+    // Keep long lines whole when the width changes. Only for text that nobody else redraws, like a COM port log.
+    void set_reflow(bool enabled) { reflow_ = enabled; }
+    // With reflow: wrap long lines, or keep them in one row with the end hidden behind the right edge.
+    void set_wrap(bool wrap);
     int rows() const { return rows_; }
-    int columns() const { return columns_; }
+    int columns() const { return view_columns_; }
 
     // Scrolling. offset = how many lines the view is above the bottom.
     int scroll_offset() const { return scroll_offset_; }
@@ -106,7 +110,14 @@ private:
     struct ScrollbackLine {
         std::vector<Cell> cells;
         bool continuation = false;
+        int width = 0;  // columns of the pane when the line was stored
     };
+    using Cells = std::vector<Cell>;
+    int text_width(int view_columns) const;
+    void read_row(int64_t line, int columns, Cells& cells) const;
+    void rewrap(int rows, int columns);
+    static void trim_blank_tail(Cells& cells);
+    static std::string as_input(const Cells& cells);
     static Cell convert(const VTermScreenCell& source);
     static uint32_t convert_color(const VTermScreen* screen, VTermColor color);
     bool is_continuation(int64_t line) const;
@@ -124,12 +135,14 @@ private:
     VTerm* vterm_ = nullptr;
     VTermScreen* screen_ = nullptr;
     VTermState* state_ = nullptr;
-    int rows_, columns_;
+    int rows_, columns_;  // columns_ is the width of the text, it can be greater than the visible one
+    int view_columns_;
     size_t max_scrollback_;
     std::deque<ScrollbackLine> scrollback_;
     int64_t evicted_ = 0;
     int scroll_offset_ = 0;
     bool scrollback_frozen_ = false;
+    bool reflow_ = false, wrap_ = false;
     int64_t prompt_scan_line_ = 0;
     bool has_selection_ = false;
     TextPosition selection_start_, selection_end_;

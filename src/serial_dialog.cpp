@@ -18,7 +18,7 @@ namespace {
 constexpr int kBauds[] = {1200, 2400, 4800, 9600, 19200, 38400, 57600, 74880, 115200, 230400, 460800, 921600, 1000000, 2000000};
 constexpr char kParities[] = {'N', 'E', 'O'};
 
-enum ControlId { kPort = 100, kBaud, kDataBits, kParity, kStopBits, kFlow, kLineEnd, kShowTime, kShowSent, kWriteLog, kLogFolder, kBrowse };
+enum ControlId { kPort = 100, kBaud, kDataBits, kParity, kStopBits, kFlow, kLineEnd, kShowTime, kShowSent, kWriteLog, kLogFolder, kBrowse, kClearBuffer, kLogSilence, kDtr, kRts };
 constexpr int kMaxFolderLength = 200;  // leaves room for the file name
 
 struct Dialog {
@@ -72,15 +72,20 @@ struct Dialog {
         add_list(kFlow, Text::kSerialFlow, 5, CBS_DROPDOWNLIST, {text(Text::kSerialNone), L"RTS/CTS", L"XON/XOFF"});
         add_list(kLineEnd, Text::kSerialLineEnd, 6, CBS_DROPDOWNLIST,
                  {L"CR LF (\\r\\n)", L"CR (\\r)", L"LF (\\n)", text(Text::kSerialNone)});
-        add(L"BUTTON", text(Text::kSerialShowTime), BS_AUTOCHECKBOX | WS_TABSTOP, kShowTime, 12, 226, 414, 22);
-        add(L"BUTTON", text(Text::kSerialShowSent), BS_AUTOCHECKBOX | WS_TABSTOP, kShowSent, 12, 250, 414, 22);
-        add(L"BUTTON", text(Text::kSerialWriteLog), BS_AUTOCHECKBOX | WS_TABSTOP, kWriteLog, 12, 274, 414, 22);
-        add(L"STATIC", text(Text::kSerialLogFolder), SS_LEFT, -1, 12, 306, 150, 20);
-        HWND folder = add(L"EDIT", L"", WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, kLogFolder, 166, 303, 174, 23);
+        add(L"STATIC", text(Text::kSerialLines), SS_LEFT, -1, 12, 224, 150, 20);
+        add(L"BUTTON", L"DTR", BS_AUTOCHECKBOX | WS_TABSTOP, kDtr, 166, 222, 70, 22);
+        add(L"BUTTON", L"RTS", BS_AUTOCHECKBOX | WS_TABSTOP, kRts, 246, 222, 70, 22);
+        add(L"BUTTON", text(Text::kSerialShowTime), BS_AUTOCHECKBOX | WS_TABSTOP, kShowTime, 12, 250, 414, 22);
+        add(L"BUTTON", text(Text::kSerialShowSent), BS_AUTOCHECKBOX | WS_TABSTOP, kShowSent, 12, 274, 414, 22);
+        add(L"BUTTON", text(Text::kSerialClearBuffer), BS_AUTOCHECKBOX | WS_TABSTOP, kClearBuffer, 12, 298, 414, 22);
+        add(L"BUTTON", text(Text::kSerialWriteLog), BS_AUTOCHECKBOX | WS_TABSTOP, kWriteLog, 12, 322, 414, 22);
+        add(L"BUTTON", text(Text::kSerialLogSilence), BS_AUTOCHECKBOX | WS_TABSTOP, kLogSilence, 30, 346, 396, 22);
+        add(L"STATIC", text(Text::kSerialLogFolder), SS_LEFT, -1, 12, 378, 150, 20);
+        HWND folder = add(L"EDIT", L"", WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, kLogFolder, 166, 375, 174, 23);
         SendMessageW(folder, EM_LIMITTEXT, kMaxFolderLength, 0);
-        add(L"BUTTON", text(Text::kSerialBrowse), BS_PUSHBUTTON | WS_TABSTOP, kBrowse, 346, 302, 80, 25);
-        add(L"BUTTON", text(Text::kSerialOpen), BS_DEFPUSHBUTTON | WS_TABSTOP, IDOK, 216, 344, 100, 28);
-        add(L"BUTTON", text(Text::kSerialCancel), BS_PUSHBUTTON | WS_TABSTOP, IDCANCEL, 326, 344, 100, 28);
+        add(L"BUTTON", text(Text::kSerialBrowse), BS_PUSHBUTTON | WS_TABSTOP, kBrowse, 346, 374, 80, 25);
+        add(L"BUTTON", text(Text::kSerialOpen), BS_DEFPUSHBUTTON | WS_TABSTOP, IDOK, 216, 416, 100, 28);
+        add(L"BUTTON", text(Text::kSerialCancel), BS_PUSHBUTTON | WS_TABSTOP, IDCANCEL, 326, 416, 100, 28);
     }
 
     void show_config() {
@@ -94,6 +99,10 @@ struct Dialog {
         select(kLineEnd, static_cast<int>(config.line_end));
         CheckDlgButton(window, kShowTime, config.show_time ? BST_CHECKED : BST_UNCHECKED);
         CheckDlgButton(window, kShowSent, config.show_sent ? BST_CHECKED : BST_UNCHECKED);
+        CheckDlgButton(window, kClearBuffer, config.clear_buffer ? BST_CHECKED : BST_UNCHECKED);
+        CheckDlgButton(window, kDtr, config.dtr ? BST_CHECKED : BST_UNCHECKED);
+        CheckDlgButton(window, kRts, config.rts ? BST_CHECKED : BST_UNCHECKED);
+        CheckDlgButton(window, kLogSilence, config.log_silence ? BST_CHECKED : BST_UNCHECKED);
         CheckDlgButton(window, kWriteLog, config.write_log ? BST_CHECKED : BST_UNCHECKED);
         SetDlgItemTextW(window, kLogFolder, log_folder_of(config).c_str());
     }
@@ -162,12 +171,16 @@ struct Dialog {
         config.line_end = static_cast<SerialLineEnd>(selected(kLineEnd));
         config.show_time = IsDlgButtonChecked(window, kShowTime) == BST_CHECKED;
         config.show_sent = IsDlgButtonChecked(window, kShowSent) == BST_CHECKED;
+        config.clear_buffer = IsDlgButtonChecked(window, kClearBuffer) == BST_CHECKED;
+        config.dtr = IsDlgButtonChecked(window, kDtr) == BST_CHECKED;
+        config.rts = IsDlgButtonChecked(window, kRts) == BST_CHECKED;
+        config.log_silence = IsDlgButtonChecked(window, kLogSilence) == BST_CHECKED;
         config.write_log = IsDlgButtonChecked(window, kWriteLog) == BST_CHECKED;
         return true;
     }
 
     void place() {
-        RECT frame = {0, 0, scaled(438), scaled(384)}, parent;
+        RECT frame = {0, 0, scaled(438), scaled(456)}, parent;
         AdjustWindowRectEx(&frame, static_cast<DWORD>(GetWindowLongW(window, GWL_STYLE)), FALSE,
                            static_cast<DWORD>(GetWindowLongW(window, GWL_EXSTYLE)));
         GetWindowRect(owner, &parent);

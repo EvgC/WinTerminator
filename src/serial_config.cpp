@@ -130,8 +130,13 @@ void SerialFormatter::add_note(const std::string& note, const std::string& date,
     screen_line_start_ = true;
     screen_row_used_ = false;
     screen_after_cr_ = false;
-    if (!log_line_start_) output.log += "\r\n";
-    output.log += date + " " + time + "  " + note + "\r\n";
+    add_log_note(note, date, time, output.log);
+}
+
+void SerialFormatter::add_log_note(const std::string& note, const std::string& date, const std::string& time,
+                                   std::string& log) {
+    if (!log_line_start_) log += "\r\n";
+    log += date + " " + time + "  " + note + "\r\n";
     log_line_start_ = true;
     log_after_cr_ = false;
 }

@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "serial_config.h"
+#include "window_look.h"
 
 // Loads lang\*.lang from the folder of the exe and selects the saved language.
 void initialize_language();
@@ -19,6 +20,19 @@ bool change_language(const std::string& code);
 // Saving and restoring of the session, on by default. Turning it off deletes the saved file.
 bool session_enabled();
 void enable_session(bool enabled);
+
+// "Always on top" and transparency.
+WindowLook load_window_look();
+void save_window_look(const WindowLook& look);
+
+// Where the user left the window shrunk to one pane. Returns false if it was never moved.
+// An empty rectangle means that only the place was chosen and the size is that of the pane.
+struct SavedRect { long left, top, right, bottom; };
+// Every pane has its own: a COM port is known by its name, other panes by their number in the session.
+bool load_mini_window(const std::string& port, int pane_id, SavedRect& rect);
+void save_mini_window(const std::string& port, int pane_id, const SavedRect& rect);
+void forget_mini_window(int pane_id);
+void forget_mini_windows();  // of all panes without a port, when a new session begins
 
 // How many of the last commands a new cmd gets: "commands" in settings.ini, 1000 by default.
 // More commands make every new pane open slower.

@@ -5,6 +5,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <cwchar>
 
 #include "language.h"
 #include "session.h"
@@ -16,6 +17,8 @@ constexpr wchar_t kSessionKey[] = L"restore_session";
 constexpr DWORD kMaxLanguageFile = 256 * 1024;
 constexpr DWORD kMaxSessionFile = 256 * 1024 * 1024;
 constexpr DWORD kMaxSentFile = 16 * 1024 * 1024;
+constexpr wchar_t kLookSection[] = L"window";
+constexpr wchar_t kMiniSection[] = L"mini_panes";
 constexpr wchar_t kSerialSection[] = L"serial";
 constexpr wchar_t kLastPortKey[] = L"last_port";
 
@@ -38,6 +41,10 @@ bool save_setting(const wchar_t* key, const std::wstring& value, const wchar_t* 
     if (folder.empty()) return false;
     CreateDirectoryW(folder.c_str(), nullptr);
     return WritePrivateProfileStringW(section, key, value.c_str(), (folder + L"\\settings.ini").c_str());
+}
+
+std::wstring mini_key(const std::string& port, int pane_id) {
+    return port.empty() ? L"pane_" + std::to_wstring(pane_id) : L"mini_place";
 }
 
 std::wstring executable_folder() {
@@ -157,6 +164,55 @@ void enable_session(bool enabled) {
     delete_sent_files();
 }
 
+WindowLook load_window_look() {
+    WindowLook look;
+    std::wstring folder = settings_folder();
+    if (folder.empty()) return look;
+    auto number = [&](const wchar_t* key, int standard) {
+        return static_cast<int>(GetPrivateProfileIntW(kLookSection, key, standard, (folder + L"\\settings.ini").c_str()));
+    };
+    look.on_top = number(L"on_top", look.on_top) != 0;
+    look.inactive_opacity = std::clamp(number(L"inactive_opacity", look.inactive_opacity), kMinOpacity, 100);
+    look.bright_on_loss = number(L"bright_on_loss", look.bright_on_loss) != 0;
+    look.fade_after_return = number(L"fade_after_return", look.fade_after_return) != 0;
+    return look;
+}
+
+void save_window_look(const WindowLook& look) {
+    save_setting(L"on_top", look.on_top ? L"1" : L"0", kLookSection);
+    save_setting(L"inactive_opacity", std::to_wstring(look.inactive_opacity), kLookSection);
+    save_setting(L"bright_on_loss", look.bright_on_loss ? L"1" : L"0", kLookSection);
+    save_setting(L"fade_after_return", look.fade_after_return ? L"1" : L"0", kLookSection);
+}
+
+bool load_mini_window(const std::string& port, int pane_id, SavedRect& rect) {
+    std::wstring folder = settings_folder();
+    if (folder.empty()) return false;
+    std::wstring section = port.empty() ? kMiniSection : std::wstring(port.begin(), port.end());
+    wchar_t value[80] = {};
+    GetPrivateProfileStringW(section.c_str(), mini_key(port, pane_id).c_str(), L"", value, 80,
+                             (folder + L"\\settings.ini").c_str());
+    return swscanf(value, L"%ld,%ld,%ld,%ld", &rect.left, &rect.top, &rect.right, &rect.bottom) == 4;
+}
+
+void save_mini_window(const std::string& port, int pane_id, const SavedRect& rect) {
+    std::wstring section = port.empty() ? kMiniSection : std::wstring(port.begin(), port.end());
+    save_setting(mini_key(port, pane_id).c_str(), std::to_wstring(rect.left) + L"," + std::to_wstring(rect.top) + L"," +
+                                                      std::to_wstring(rect.right) + L"," + std::to_wstring(rect.bottom),
+                 section.c_str());
+}
+
+void forget_mini_window(int pane_id) {
+    std::wstring folder = settings_folder();
+    if (!folder.empty())
+        WritePrivateProfileStringW(kMiniSection, mini_key("", pane_id).c_str(), nullptr, (folder + L"\\settings.ini").c_str());
+}
+
+void forget_mini_windows() {
+    std::wstring folder = settings_folder();
+    if (!folder.empty()) WritePrivateProfileStringW(kMiniSection, nullptr, nullptr, (folder + L"\\settings.ini").c_str());
+}
+
 int recall_limit() {
     constexpr int kDefault = 1000, kSmallest = 50;
     std::wstring folder = settings_folder();
@@ -191,6 +247,11 @@ SerialConfig load_serial_config(const std::string& port) {
     config.show_time = number(L"show_time", 1) != 0;
     config.show_sent = number(L"show_sent", 1) != 0;
     config.write_log = number(L"write_log", 1) != 0;
+    config.dtr = number(L"dtr", 1) != 0;
+    config.rts = number(L"rts", 1) != 0;
+    config.wrap_lines = number(L"wrap_lines", 0) != 0;
+    config.clear_buffer = number(L"clear_buffer", 0) != 0;
+    config.log_silence = number(L"log_silence", 0) != 0;
     std::wstring value(4096, L'\0');
     value.resize(GetPrivateProfileStringW(section.c_str(), L"log_folder", L"", value.data(),
                                           static_cast<DWORD>(value.size()), (folder + L"\\settings.ini").c_str()));
@@ -213,6 +274,11 @@ void save_serial_config(const SerialConfig& config) {
     save(L"show_time", config.show_time);
     save(L"show_sent", config.show_sent);
     save(L"write_log", config.write_log);
+    save(L"dtr", config.dtr);
+    save(L"rts", config.rts);
+    save(L"wrap_lines", config.wrap_lines);
+    save(L"clear_buffer", config.clear_buffer);
+    save(L"log_silence", config.log_silence);
     std::string log_folder = escape_value(config.log_folder);
     save_setting(L"log_folder", std::wstring(log_folder.begin(), log_folder.end()), section.c_str());
     save_setting(kLastPortKey, section, kSerialSection);

@@ -2,12 +2,14 @@
 // Copyright (C) 2026 Evgeny Chasovnikov (EvgC)
 // Core tests (screen, scrollback, selection, layout). Run on any OS.
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
 #include <string>
 
 #include "../src/language.h"
+#include "../src/window_look.h"
 #include "../src/layout.h"
 #include "../src/line_editor.h"
 #include "../src/serial_config.h"
@@ -205,7 +207,9 @@ static void test_languages() {
         for (Text item : {Text::kMenuCopy, Text::kMenuPaste, Text::kMenuSplitTopBottom, Text::kMenuSplitLeftRight,
                           Text::kMenuZoom, Text::kMenuBroadcast, Text::kMenuLanguage, Text::kMenuLanguageAuto,
                           Text::kMenuSession, Text::kMenuClose, Text::kMenuSerial, Text::kMenuSerialLast,
-                          Text::kMenuSerialSettings, Text::kMenuSerialClose, Text::kSerialReconnect}) {
+                          Text::kMenuSerialSettings, Text::kMenuSerialWrap, Text::kMenuSerialClose,
+                          Text::kMenuLook, Text::kMenuOnTop, Text::kMenuInactive, Text::kMenuBrightOnLoss,
+                          Text::kMenuFadeAfterReturn, Text::kMenuKeys, Text::kMenuMini, Text::kSerialReconnect}) {
             std::string translated = translate(item, {"COM4"});
             select_language("en");
             CHECK(translated != translate(item, {"COM4"}));
@@ -419,6 +423,153 @@ static void test_serial() {
     CHECK(layout.rect_of(7).left == place.left && layout.pane_ids() == std::vector<int>({1, 7}));
 }
 
+static void test_reflow() {
+    // Long lines are wrapped again and come back, with colors, in the screen and in the scrollback.
+    for (int count : {3, 40}) {
+        TerminalScreen screen(8, 60, 1000);
+        screen.set_reflow(true);
+        screen.set_wrap(true);
+        std::string expected;
+        for (int i = 0; i < count; i++) {
+            std::string line = std::to_string(i) + " ";
+            while (line.size() < static_cast<size_t>(20 + i * 7 % 150)) line += static_cast<char>('a' + (line.size() + i) % 26);
+            std::string bytes = "\x1b[91m" + line + "\x1b[0m\r\n";
+            screen.feed(bytes.data(), bytes.size());
+            expected += line + "\n";
+        }
+        std::string before = screen.history_text();
+        CHECK(before.find(expected.substr(0, expected.size() - 1)) == 0);
+        for (int columns : {30, 100, 21, 47, 200, 60}) {
+            screen.resize(columns % 2 ? 5 : 11, columns);
+            CHECK(screen.history_text() == before);
+            CHECK(screen.cursor().col == 0);
+        }
+        std::vector<Cell> cells;
+        screen.read_line(screen.first_line(), cells);
+        CHECK(cells[0].chars[0] == '0' && cells[0].foreground == 0x005648E7);
+        screen.feed("next", 4);
+        CHECK(screen.history_text() == before + (before.back() == '\n' ? "" : "\n") + "next");
+        // An unfinished line continues after the change of width.
+        screen.resize(8, 25);
+        screen.feed(" word", 5);
+        CHECK(screen.history_text().find("next word") != std::string::npos);
+    }
+    TerminalScreen wide(4, 24, 100);
+    wide.set_reflow(true);
+    wide.set_wrap(true);
+    std::string text = "漢字漢字漢字漢字漢字漢字漢字漢字漢字漢字x\r\nпривет e\xCC\x81\r\n";
+    wide.feed(text.data(), text.size());
+    std::string before = wide.history_text();
+    for (int columns : {21, 40, 33, 24}) wide.resize(4, columns);
+    CHECK(wide.history_text() == before);
+    // The view stays at the same line when scrolled up.
+    TerminalScreen view(5, 50, 1000);
+    view.set_reflow(true);
+    view.set_wrap(true);
+    for (int i = 0; i < 100; i++) {
+        std::string line = "line " + std::to_string(i) + std::string(60, '.') + "\r\n";
+        view.feed(line.data(), line.size());
+    }
+    std::string top;
+    for (int offset = 100; top.find("line") != 0; offset++) {
+        view.scroll_to(offset);
+        view.select_line(view.view_top());
+        top = view.selected_text();
+    }
+    view.resize(5, 90);
+    view.select_line(view.view_top());
+    CHECK(view.selected_text().find(top) == 0 && view.selected_text().size() > top.size());
+    // Without wrapping a long line takes one row, its hidden end is not lost.
+    TerminalScreen cut(6, 40, 1000);
+    cut.set_reflow(true);
+    std::string all;
+    for (int i = 0; i < 30; i++) {
+        std::string line = "row " + std::to_string(i) + std::string(static_cast<size_t>(i * 6), '#') + "|end";
+        all += (i ? "\n" : "") + line;
+        cut.feed((line + "\r\n").data(), line.size() + 2);
+        if (i == 15) cut.resize(6, 30);
+    }
+    CHECK(cut.columns() == 30 && cut.scrollback_size() == 25 && cut.history_text() == all);
+    std::vector<Cell> row;
+    cut.read_line(cut.live_top(), row);
+    CHECK(row.size() == 30 && row[29].chars[0] == '#');
+    cut.select_line(cut.live_top());
+    CHECK(cut.selected_text().find("|end") != std::string::npos);  // the whole line is copied
+    cut.set_wrap(true);
+    CHECK(cut.scrollback_size() > 60 && cut.history_text() == all);
+    cut.set_wrap(false);
+    CHECK(cut.scrollback_size() == 25 && cut.history_text() == all);
+    cut.resize(9, 7);
+    cut.resize(6, 200);
+    CHECK(cut.history_text() == all);
+    cut.read_line(cut.live_top() + 4, row);
+    CHECK(row.size() == 200 && row[6 + 29 * 6 + 3].chars[0] == 'd');
+
+    // Without the mode nothing changes for programs that redraw the screen themselves.
+    TerminalScreen usual(5, 40, 100);
+    usual.feed("0123456789012345678901234567890123456789", 40);
+    usual.resize(5, 30);
+    CHECK(usual.history_text().find("012345678901234567890123456789") == 0 && usual.scrollback_size() == 0);
+    // Random output and sizes: no crash, sizes are right.
+    unsigned seed = 7;
+    auto random = [&](int limit) { seed = seed * 1103515245u + 12345u; return static_cast<int>((seed >> 16) % static_cast<unsigned>(limit)); };
+    TerminalScreen fuzz(10, 40, 300);
+    fuzz.set_reflow(true);
+    fuzz.set_wrap(true);
+    const char* parts[] = {"abc", "\r\n", "\n", "\r", "漢字", "\x1b[31m", "\x1b[H", "\x1b[5;5H", "\x1b[2J", "\x1b[K", "\x1b[?1049h",
+                           "\x1b[?1049l", "\t", "\b", "e\xCC\x81", "\x1b[2;4r", "\x1b[r", "\x1b[?7l", "\x1b[3J", "0123456789012345678901234567890123456789"};
+    for (int i = 0; i < 20000; i++) {
+        const char* part = parts[random(20)];
+        fuzz.feed(part, std::strlen(part));
+        if (random(8) == 0) fuzz.resize(1 + random(30), 1 + random(120));
+        if (random(20) == 0) fuzz.set_wrap(random(2) == 0);
+        if (random(5) == 0) fuzz.scroll_to(random(200));
+        std::vector<Cell> cells;
+        fuzz.read_line(fuzz.view_top(), cells);
+        if (static_cast<int>(cells.size()) != fuzz.columns()) { CHECK(false); break; }
+    }
+    CHECK(fuzz.scrollback_size() >= 0);
+}
+
+static void test_window_look() {
+    WindowLook look;
+    WindowOpacity opacity;
+    CHECK(opacity.update(look, false, false) == 100 && opacity.update(look, false, true) == 100);  // off by default
+    look.on_top = true;
+    CHECK(opacity.update(look, true, false) == 100 && opacity.update(look, false, false) == 85);
+    // The port is lost and comes back.
+    CHECK(opacity.update(look, false, true) == 100 && opacity.update(look, false, false) == 85);
+    // Used while the port is lost: opaque until it returns.
+    CHECK(opacity.update(look, true, true) == 100 && opacity.update(look, false, true) == 100);
+    CHECK(opacity.update(look, false, false) == 85);
+    // Without the return: opaque until the window is used.
+    look.fade_after_return = false;
+    CHECK(opacity.update(look, false, false) == 85 && opacity.update(look, false, true) == 100);
+    CHECK(opacity.update(look, false, false) == 100 && opacity.update(look, false, false) == 100);
+    CHECK(opacity.update(look, true, false) == 100 && opacity.update(look, false, false) == 85);
+    look.bright_on_loss = false;
+    CHECK(opacity.update(look, false, true) == 85);
+    look.bright_on_loss = true;
+    CHECK(opacity.update(look, false, true) == 100);
+    look.on_top = false;
+    CHECK(opacity.update(look, false, false) == 100);
+    look.on_top = true;
+    look.inactive_opacity = 50;
+    CHECK(opacity.update(look, false, false) == 50);  // turning it off forgets the old loss
+}
+
+static void test_window_drag() {
+    auto same = [](DragRect a, DragRect b) {
+        return a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom;
+    };
+    DragRect start = {100, 100, 500, 400};
+    CHECK(same(dragged(start, kDragMove, -300, 20, 150, 50), {-200, 120, 200, 420}));
+    CHECK(same(dragged(start, kDragRight, 50, 99, 150, 50), {100, 100, 550, 400}));
+    CHECK(same(dragged(start, kDragTop | kDragLeft, -10, -20, 150, 50), {90, 80, 500, 400}));
+    CHECK(same(dragged(start, kDragBottom | kDragRight, -1000, -1000, 150, 50), {100, 100, 250, 150}));
+    CHECK(same(dragged(start, kDragTop | kDragLeft, 1000, 1000, 150, 50), {350, 350, 500, 400}));
+}
+
 int main() {
     test_cyrillic_and_split_utf8();
     test_scrollback();
@@ -436,6 +587,9 @@ int main() {
     test_commands();
     test_line_editor();
     test_serial();
+    test_reflow();
+    test_window_look();
+    test_window_drag();
     std::printf("checks=%d failures=%d\n", checks, failures);
     return failures != 0;
 }
