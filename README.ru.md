@@ -4,6 +4,8 @@
 
 Терминал для Windows с делением окна на панели. C++17, ConPTY, libvterm, GDI. Нужна Windows 10 1809 или новее, 64 бита.
 
+![WinTerminator с тремя панелями](docs/screenshot.png)
+
 Готовая программа: [Releases](https://github.com/EvgC/WinTerminator/releases). Установка не нужна: распакуйте zip и запустите `WinTerminator.exe`. Файл не подписан, поэтому SmartScreen может показать предупреждение.
 
 ## Запуск
