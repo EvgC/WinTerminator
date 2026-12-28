@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Copyright (C) 2026 WinTerminator authors
+// Copyright (C) 2026 Evgeny Chasovnikov (EvgC)
 // Current directory of another process.
 #pragma once
 #include <windows.h>

@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Copyright (C) 2026 WinTerminator authors
+# Copyright (C) 2026 Evgeny Chasovnikov (EvgC)
 # Core tests on the current system. Requires gcc and g++.
 set -e
 cd "$(dirname "$0")"

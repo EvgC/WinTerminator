@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Copyright (C) 2026 WinTerminator authors
+// Copyright (C) 2026 Evgeny Chasovnikov (EvgC)
 // Screen of one pane: libvterm, scrollback, selection, input encoding. No Windows API.
 #pragma once
 #include <cstdint>

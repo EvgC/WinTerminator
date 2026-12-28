@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Copyright (C) 2026 WinTerminator authors
+// Copyright (C) 2026 Evgeny Chasovnikov (EvgC)
 // Only for testing under Wine: there a program in ConPTY does not get standard
 // console handles. Open them explicitly and run the given command.
 #include <windows.h>

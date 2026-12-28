@@ -1,7 +1,14 @@
 WinTerminator third-party licenses
 
 WinTerminator itself is licensed under the GNU GPL, version 3 or later: see LICENSE.
-WinTerminator.exe is statically linked with the components below.
+The components below are linked into WinTerminator.exe, depending on how it was built:
+
+- libvterm: always.
+- Zig runtime, mingw-w64 runtime and LLVM libraries: only when built with
+  build.bat or build.sh.
+- When built with Visual Studio (build_vs.bat), the exe contains the Microsoft
+  Visual C++ runtime instead. The exe files in GitHub Releases are built this way.
+
 Distribute this file and LICENSE together with WinTerminator.exe.
 
 ==============================================================================

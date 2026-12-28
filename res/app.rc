@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Copyright (C) 2026 WinTerminator authors
+// Copyright (C) 2026 Evgeny Chasovnikov (EvgC)
 #include "../src/version.h"
 
 1 ICON "app.ico"
@@ -14,7 +14,7 @@ BEGIN
     BEGIN
       VALUE "FileDescription", "WinTerminator"
       VALUE "FileVersion", WT_VERSION_TEXT
-      VALUE "LegalCopyright", "Copyright (C) 2026 WinTerminator authors. GPL-3.0-or-later"
+      VALUE "LegalCopyright", "Copyright (C) 2026 Evgeny Chasovnikov (EvgC). GPL-3.0-or-later"
       VALUE "ProductName", "WinTerminator"
       VALUE "ProductVersion", WT_VERSION_TEXT
     END

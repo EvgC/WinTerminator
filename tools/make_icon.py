@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Copyright (C) 2026 WinTerminator authors
+# Copyright (C) 2026 Evgeny Chasovnikov (EvgC)
 # Draws res/app.ico. Requires: pip install pillow
 # Small sizes are stored as BMP: PNG frames below 256 pixels are not reliable in window titles.
 import io

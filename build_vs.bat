@@ -1,6 +1,6 @@
 @echo off
 rem SPDX-License-Identifier: GPL-3.0-or-later
-rem Copyright (C) 2026 WinTerminator authors
+rem Copyright (C) 2026 Evgeny Chasovnikov (EvgC)
 rem Build with Visual Studio 2019 or newer (Desktop development with C++).
 cd /d "%~dp0"
 rem A 32-bit developer prompt is not enough: only x64 is supported.

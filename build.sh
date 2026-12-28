@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Copyright (C) 2026 WinTerminator authors
+# Copyright (C) 2026 Evgeny Chasovnikov (EvgC)
 # Builds WinTerminator.exe on Linux, macOS or Windows (Git Bash). Requires: pip install ziglang
 set -e
 cd "$(dirname "$0")"
