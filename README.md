@@ -1,4 +1,4 @@
-# WinTerminator 1.5.8
+# WinTerminator 1.7.0
 
 [Русский](README.ru.md)
 
@@ -30,7 +30,7 @@ A new pane opens in the current directory of the pane you split. In PowerShell i
 
 cmd reports its directory in the pane title. To make this work, the terminal extends the `PROMPT` variable.
 
-The window title shows the version and the platform, for example `WinTerminator 1.5.8 x64`.
+The window title shows the version and the platform, for example `WinTerminator 1.7.0 x64`.
 
 ## Keys
 
@@ -38,11 +38,13 @@ The window title shows the version and the platform, for example `WinTerminator 
 | --- | --- |
 | Ctrl+Shift+O | split top/bottom |
 | Ctrl+Shift+E | split left/right |
-| Ctrl+Shift+W | close the pane |
+| Ctrl+Shift+W | close the COM port, or the pane if there is no port |
 | Ctrl+Shift+X | maximize the pane / restore |
 | Alt+arrows | go to the next pane in that direction |
 | Ctrl+Shift+arrows | move the pane border (or drag it with the mouse) |
 | Alt+A / Alt+O | type in all panes: on / off |
+| Ctrl+Shift+S | open the last COM port in the pane |
+| Ctrl+Shift+R | reconnect the COM port |
 | Ctrl+Shift+C / Ctrl+Shift+V | copy / paste |
 | Shift+PageUp / PageDown, wheel | scroll |
 | Ctrl+Shift+Home / End | go to the start / end of the scrollback |
@@ -58,6 +60,17 @@ The mouse works like in PuTTY:
 If a program uses the mouse itself, hold Shift to select text.
 
 Pasted text with several lines runs at once, line by line.
+
+## COM port
+
+The active pane can become a serial terminal: Ctrl+right click, "COM port", then choose a port. Ctrl+Shift+S opens the last port with its settings. If that port is already open in another pane, it offers a free one. Each port takes one pane, and several ports can be open at once. cmd keeps running behind the port. Ctrl+Shift+W closes the port and brings back the pane where it was opened; press it again to close the pane itself. After a restart of the terminal, a new cmd opens there in the same directory.
+
+- Type in the field at the bottom of the pane. The line goes to the port only when you press Enter. Up and Down show previous lines, separate for every port. Esc clears the field. If you paste several lines, the terminal asks before sending them.
+- When the board is unplugged, the text stays. The terminal waits for the same port and connects again by itself. To reconnect by hand, use the button in the pane title or Ctrl+Shift+R.
+- Every port has its own settings: "COM port", "Settings...". The defaults are 115200, 8N1, no flow control, CR LF at the end of a line.
+- The log goes to `Documents\WinTerminator`, or to the folder chosen in the settings of the port: a new file each time a port is opened, with the date and time of every line. Old files are not deleted.
+- Opening a port turns on DTR and RTS. Some boards restart because of this.
+- Sent lines are stored unencrypted in `%APPDATA%\WinTerminator\sent_COM4.txt`, except those that start with a space. If showing sent lines is on, all of them also go to the log.
 
 ## Session
 
@@ -81,16 +94,23 @@ This works when `WinTerminator` is started without a command and the prompt look
 
 ## Languages
 
-English and Russian are built in. Choose the language in the menu (Ctrl+right click). By default it is the same as in Windows, or English if there is no such translation.
+English and Russian are built in. The `lang` folder next to `WinTerminator.exe` adds the menu in Hebrew, German, French, Spanish, Portuguese, Italian, Romanian, Bulgarian, Polish, Ukrainian, Simplified Chinese, Korean and Japanese; everything else stays in English. Native speakers have not checked these translations, so corrections are welcome. Choose the language in the menu (Ctrl+right click). By default it is the same as in Windows, or English if there is no such translation.
 
 To add a language without rebuilding:
 
-1. Create a `lang` folder next to `WinTerminator.exe`.
+1. Open the `lang` folder next to `WinTerminator.exe`, or create it.
 2. Copy `lang/template.txt` there and name it after the language code, for example `de.lang`.
 3. Translate the text to the right of `=` and save the file as UTF-8. Keep `%1`, `%2` and `%3`: they are replaced with values.
 4. Restart the program and choose the language in the menu.
 
 Lines without a translation are shown in English. A `ru.lang` or `en.lang` file replaces the built-in language.
+
+## Known limitations
+
+- A board may collect its output while the port is closed. When the port opens, all of it arrives at once, and the terminal shows it instead of discarding it. The time of these lines is when they were received, not when they happened. If the buffer of the board overflows, some lines are lost or joined before they reach the terminal.
+- Only lines sent with Enter go to a COM port. Ctrl+C and other control characters are not sent.
+- Several pasted lines go to the port without pauses. A slow board may miss some of them.
+- Right-to-left text (Hebrew, Arabic) inside panes is shown in reverse order.
 
 ## Building
 

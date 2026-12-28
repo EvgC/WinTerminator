@@ -15,6 +15,8 @@
 #include "language.h"
 #include "layout.h"
 #include "renderer.h"
+#include "serial_dialog.h"
+#include "serial_session.h"
 #include "session.h"
 #include "settings.h"
 #include "terminal_screen.h"
@@ -40,7 +42,7 @@ struct Pane {
     int id = 0;
     PaneRect rect;
     std::unique_ptr<TerminalScreen> screen;
-    std::unique_ptr<ConPtySession> session;
+    std::unique_ptr<ConPtySession> session;  // null for a pane with a COM port
     std::wstring fallback_title;
     std::wstring directory;  // last known directory of the program
     bool reports_directory = false;  // the program shows its directory in the title
@@ -51,10 +53,23 @@ struct Pane {
     std::string recalled_history;
     bool finished = false;  // the program has exited, the pane waits for Enter
     bool dirty = true;
+
+    // Pane with a COM port.
+    std::unique_ptr<SerialSession> serial;
+    SerialConfig serial_config;
+    SerialState serial_state = SerialState::kConnecting;
+    DWORD serial_error = 0;
+    SerialFormatter formatter{true};
+    SerialLog log;
+    LineEditor editor;
+    // The pane where the port was opened. Its program keeps running and comes back when the port is closed.
+    std::unique_ptr<Pane> covered;
 };
 
 enum MenuCommand : UINT {
     kMenuCopy = 1, kMenuPaste, kMenuSplitTopBottom, kMenuSplitLeftRight, kMenuZoom, kMenuBroadcast, kMenuClose, kMenuSession,
+    kMenuSerialLast = 50, kMenuSerialReconnect, kMenuSerialSettings,
+    kMenuSerialFirst = 60,  // followed by one id per port
     kMenuLanguageAuto = 100, kMenuLanguageFirst,  // followed by one id per language
 };
 
@@ -71,20 +86,44 @@ private:
 
     // Panes.
     Pane* find(int pane_id);
+    Pane* find_with_covered(int pane_id);
     Pane* active() { return find(active_id_); }
     bool open_pane(int pane_id, const PaneRect& rect, const std::wstring& directory, const std::string& history);
     bool is_plain_cmd() const { return command_ == L"cmd.exe" || command_ == L"cmd"; }
+    std::unique_ptr<Pane> make_pane(int pane_id, const PaneRect& rect, const std::wstring& directory);
     void finish_recalls();
     void split(SplitKind kind);
     void read_directory_from_title(Pane& pane);
     std::wstring directory_of(Pane& pane);
     void close_pane(int pane_id);
+    void close_port_or_pane();
     void set_active(int pane_id);
     void toggle_zoom();
     void set_broadcast(bool enabled);
     void relayout();
+    PaneRect output_rect(const Pane& pane) const;  // the pane without its input field
+    bool over_text(const Pane& pane, int x_pos, int y_pos) const;
     void grid_size(const PaneRect& rect, int& rows, int& columns) const;
+    std::wstring title_of(const Pane& pane) const;
     void for_input_targets(const std::function<void(Pane&)>& action);
+
+    // COM ports.
+    void open_serial_pane(int pane_id, const PaneRect& rect, const std::wstring& directory, const std::string& history,
+                          const SerialConfig& config);
+    void start_serial(Pane& pane, const SerialConfig& config);
+    void open_port(const SerialConfig& config);
+    void close_port(Pane& pane);
+    void put_in_place(int old_id, int new_id);
+    void open_last_port();
+    void edit_port();
+    void edit_port(SerialConfig config);
+    Pane* pane_of_port(const std::string& port);
+    void reconnect_port(Pane& pane);
+    void receive_serial(Pane& pane);
+    void show_serial_text(Pane& pane, const SerialFormatter::Text& text);
+    void add_serial_note(Pane& pane, const std::string& note, const char* color, const SYSTEMTIME& time);
+    void edit_line(Pane& pane, VTermKey key);
+    void send_line(Pane& pane);
 
     // Session.
     bool restore_session(int show);
@@ -160,6 +199,18 @@ private:
 
 std::wstring text_of(Text text, std::initializer_list<std::string> values = {}) {
     return to_wide(translate(text, values));
+}
+
+std::string date_text(const SYSTEMTIME& time) {
+    char text[32];
+    wsprintfA(text, "%04d-%02d-%02d", time.wYear, time.wMonth, time.wDay);
+    return text;
+}
+
+std::string time_text(const SYSTEMTIME& time) {
+    char text[32];
+    wsprintfA(text, "%02d:%02d:%02d.%03d", time.wHour, time.wMinute, time.wSecond, time.wMilliseconds);
+    return text;
 }
 
 bool directory_exists(const std::wstring& path) {
@@ -248,6 +299,39 @@ Pane* App::find(int pane_id) {
     return found == panes_.end() ? nullptr : found->second.get();
 }
 
+PaneRect App::output_rect(const Pane& pane) const {
+    PaneRect rect = pane.rect;
+    if (pane.serial) rect.bottom = std::max(rect.top, rect.bottom - renderer_.input_height());
+    return rect;
+}
+
+bool App::over_text(const Pane& pane, int x_pos, int y_pos) const {
+    PaneRect output = output_rect(pane);
+    return renderer_.grid_rect(output).contains(x_pos, y_pos) || (pane.serial && y_pos >= output.bottom);
+}
+
+std::wstring App::title_of(const Pane& pane) const {
+    if (pane.serial) {
+        const std::string& port = pane.serial_config.port;
+        switch (pane.serial_state) {
+            case SerialState::kAbsent: return text_of(Text::kSerialOffline, {port});
+            case SerialState::kBusy: return text_of(Text::kSerialBusy, {port});
+            case SerialState::kFailed: return text_of(Text::kSerialFailed, {port, std::to_string(pane.serial_error)});
+            case SerialState::kReconnecting: return text_of(Text::kSerialReconnecting, {port});
+            default: return to_wide(describe(pane.serial_config));
+        }
+    }
+    return pane.screen->title().empty() ? pane.fallback_title : to_wide(pane.screen->title());
+}
+
+// Also finds a program whose pane is covered by a COM port.
+Pane* App::find_with_covered(int pane_id) {
+    if (Pane* pane = find(pane_id)) return pane;
+    for (auto& [port_id, pane] : panes_)
+        if (pane->covered && pane->covered->id == pane_id) return pane->covered.get();
+    return nullptr;
+}
+
 void App::grid_size(const PaneRect& rect, int& rows, int& columns) const {
     PaneRect grid = renderer_.grid_rect(rect);
     rows = std::clamp(grid.height() / renderer_.cell_height(), 1, 1000);
@@ -266,13 +350,18 @@ std::wstring recall_command(size_t count, int limit) {
     return command + L"\"";
 }
 
-bool App::open_pane(int pane_id, const PaneRect& rect, const std::wstring& directory, const std::string& history) {
+std::unique_ptr<Pane> App::make_pane(int pane_id, const PaneRect& rect, const std::wstring& directory) {
     auto pane = std::make_unique<Pane>();
     pane->id = pane_id;
     pane->rect = rect;
-    pane->fallback_title = command_;
     pane->start_time = GetTickCount64();
     pane->directory = directory;
+    return pane;
+}
+
+bool App::open_pane(int pane_id, const PaneRect& rect, const std::wstring& directory, const std::string& history) {
+    std::unique_ptr<Pane> pane = make_pane(pane_id, rect, directory);
+    pane->fallback_title = command_;
     int rows, columns;
     grid_size(rect, rows, columns);
     pane->screen = std::make_unique<TerminalScreen>(rows, columns, kScrollbackLines);
@@ -308,7 +397,8 @@ bool App::open_pane(int pane_id, const PaneRect& rect, const std::wstring& direc
 void App::finish_recalls() {
     bool waiting = false;
     ULONGLONG now = GetTickCount64();
-    for (auto& [pane_id, pane] : panes_) {
+    for (auto& [pane_id, shown] : panes_) {
+        Pane* pane = shown->covered ? shown->covered.get() : shown.get();
         if (!pane->recalling) continue;
         bool ready = pane->prompt_seen && now - pane->prompt_seen >= kRecallCheckMs;
         if (!ready && now - pane->start_time < kRecallLimitMs) {
@@ -337,7 +427,7 @@ void App::read_directory_from_title(Pane& pane) {
 
 // Last known directory. Asks the process only if the title has never shown it.
 std::wstring App::directory_of(Pane& pane) {
-    if (!pane.reports_directory) {
+    if (pane.session && !pane.reports_directory) {
         std::wstring directory = pane.session->current_directory();
         if (!directory.empty()) pane.directory = directory;
     }
@@ -370,6 +460,7 @@ void App::close_pane(int pane_id) {
         ReleaseCapture();
     }
     if (panes_.size() == 1) save_session();  // the last pane: the window is about to close
+    if (find(pane_id)->serial) save_sent_lines(find(pane_id)->serial_config.port, find(pane_id)->editor.history());
     int next_focus = layout_.close(pane_id);
     panes_.erase(pane_id);
     if (panes_.empty()) {
@@ -425,10 +516,10 @@ void App::relayout() {
         if (zoomed_id_ && pane_id != zoomed_id_) continue;  // hidden panes keep their size
         pane->rect = zoomed_id_ ? area : layout_.rect_of(pane_id);
         int rows, columns;
-        grid_size(pane->rect, rows, columns);
+        grid_size(output_rect(*pane), rows, columns);
         if (rows != pane->screen->rows() || columns != pane->screen->columns()) {
             pane->screen->resize(rows, columns);
-            pane->session->resize(rows, columns);
+            if (pane->session) pane->session->resize(rows, columns);
         }
     }
     repaint_all();
@@ -440,6 +531,223 @@ void App::for_input_targets(const std::function<void(Pane&)>& action) {
         return;
     }
     for (auto& [pane_id, pane] : panes_) action(*pane);
+}
+
+// Closing a port brings back the pane where it was opened; the next time that pane is closed.
+void App::close_port_or_pane() {
+    Pane* pane = active();
+    if (!pane) return;
+    if (pane->serial) close_port(*pane);
+    else close_pane(pane->id);
+}
+
+// ---------------------------------------------------------------- COM ports
+
+void App::open_serial_pane(int pane_id, const PaneRect& rect, const std::wstring& directory, const std::string& history,
+                           const SerialConfig& config) {
+    std::unique_ptr<Pane> pane = make_pane(pane_id, rect, directory);
+    pane->screen = std::make_unique<TerminalScreen>(1, 2, kScrollbackLines);
+    // Answers of the terminal to queries of the device are not sent: only Enter sends.
+    pane->screen->on_send = [](const char*, size_t) {};
+    pane->screen->on_bell = [] { MessageBeep(MB_OK); };
+    start_serial(*pane, config);
+    int rows, columns;
+    grid_size(output_rect(*pane), rows, columns);
+    pane->screen->resize(rows, columns);
+    pane->screen->restore_history(history);
+    panes_[pane_id] = std::move(pane);
+}
+
+// Opens the port in the pane or restarts it with new settings; the text stays.
+void App::start_serial(Pane& pane, const SerialConfig& config) {
+    if (pane.serial_config.port != config.port) {
+        pane.log.close();
+        pane.editor.set_history(load_sent_lines(config.port));
+    }
+    // A changed folder needs a new file; after a failure the settings window gives another try.
+    if (!config.write_log || pane.log.failed() || pane.serial_config.log_folder != config.log_folder) pane.log.close();
+    pane.serial.reset();
+    pane.serial_config = config;
+    pane.serial_state = SerialState::kConnecting;
+    pane.formatter = SerialFormatter(config.show_time);
+    pane.serial = std::make_unique<SerialSession>(config, window_, pane.id);
+}
+
+// Turns the active pane into a terminal of the port. An already open port is only activated.
+void App::open_port(const SerialConfig& config) {
+    for (auto& [pane_id, pane] : panes_) {
+        if (!pane->serial || pane->serial_config.port != config.port) continue;
+        if (zoomed_id_ && zoomed_id_ != pane_id) toggle_zoom();
+        set_active(pane_id);
+        return;
+    }
+    Pane* pane = active();
+    if (!pane) return;
+    if (pane->serial) {
+        save_sent_lines(pane->serial_config.port, pane->editor.history());
+        start_serial(*pane, config);
+    } else {
+        int old_id = pane->id, new_id = next_id_++;
+        open_serial_pane(new_id, pane->rect, directory_of(*pane), "", config);
+        if (focused_) pane->screen->focus_changed(false);
+        panes_[new_id]->covered = std::move(panes_[old_id]);
+        put_in_place(old_id, new_id);
+    }
+    save_serial_config(config);
+    relayout();
+    update_window_title();
+}
+
+// The new pane is already in panes_; it takes the place of the old one.
+void App::put_in_place(int old_id, int new_id) {
+    if (drag_ != Drag::kNone) {
+        drag_ = Drag::kNone;
+        drag_node_ = nullptr;
+        ReleaseCapture();
+    }
+    layout_.replace_id(old_id, new_id);
+    panes_.erase(old_id);
+    if (active_id_ == old_id) active_id_ = new_id;
+    if (zoomed_id_ == old_id) zoomed_id_ = new_id;
+    high_surrogate_ = 0;
+}
+
+void App::close_port(Pane& pane) {
+    save_sent_lines(pane.serial_config.port, pane.editor.history());
+    int old_id = pane.id, new_id = 0;
+    if (pane.covered) {
+        new_id = pane.covered->id;
+        pane.covered->rect = pane.rect;
+        panes_[new_id] = std::move(pane.covered);
+        if (focused_) panes_[new_id]->screen->focus_changed(true);
+    } else {
+        // The port was restored with the session, or its program has exited: start a new one there.
+        new_id = next_id_++;
+        if (!open_pane(new_id, pane.rect, directory_of(pane), "")) return;
+    }
+    put_in_place(old_id, new_id);
+    relayout();
+    update_window_title();
+}
+
+void App::open_last_port() {
+    std::string last = last_serial_port();
+    if (last.empty()) {
+        edit_port();
+        return;
+    }
+    Pane* open = pane_of_port(last);
+    if (open && open->id != active_id_) {
+        // The last port is in use in another pane, so the user wants one more port.
+        for (const SerialPort& port : available_serial_ports()) {
+            if (pane_of_port(port.name)) continue;
+            edit_port(load_serial_config(port.name));
+            return;
+        }
+    }
+    open_port(load_serial_config(last));
+}
+
+Pane* App::pane_of_port(const std::string& port) {
+    for (auto& [pane_id, pane] : panes_)
+        if (pane->serial && pane->serial_config.port == port) return pane.get();
+    return nullptr;
+}
+
+void App::edit_port() {
+    Pane* pane = active();
+    if (!pane) return;
+    std::string port = pane->serial ? pane->serial_config.port : last_serial_port();
+    edit_port(port.empty() ? SerialConfig() : load_serial_config(port));
+}
+
+void App::edit_port(SerialConfig config) {
+    if (!edit_serial_config(window_, config)) return;
+    save_serial_config(config);
+    for (auto& [pane_id, open] : panes_)
+        if (open->serial && open->serial_config.port == config.port) start_serial(*open, config);
+    open_port(config);
+    repaint_all();
+}
+
+void App::reconnect_port(Pane& pane) { pane.serial->reconnect(); }
+
+void App::show_serial_text(Pane& pane, const SerialFormatter::Text& text) {
+    pane.screen->feed(text.screen.data(), text.screen.size());
+    session_dirty_ = true;
+    if (pane.serial_config.write_log && !pane.log.append(pane.serial_config, text.log)) {
+        std::string note = "\r\n\x1b[0;93m" + translate(Text::kSerialNoLog, {to_utf8(log_folder_of(pane.serial_config))}) + "\x1b[0m\r\n";
+        pane.screen->feed(note.data(), note.size());
+    }
+}
+
+void App::add_serial_note(Pane& pane, const std::string& note, const char* color, const SYSTEMTIME& time) {
+    SerialFormatter::Text text;
+    pane.formatter.add_note(note, date_text(time), time_text(time), text);
+    size_t start = text.screen.compare(0, 2, "\r\n") == 0 ? 2 : 0;
+    text.screen.insert(start, color);
+    text.screen += "\x1b[0m";
+    show_serial_text(pane, text);
+}
+
+void App::receive_serial(Pane& pane) {
+    bool state_changed = false;
+    for (const SerialEvent& event : pane.serial->take_events()) {
+        const std::string& port = pane.serial_config.port;
+        if (event.kind == SerialEvent::Kind::kBytes) {
+            SerialFormatter::Text text;
+            pane.formatter.add_bytes(event.bytes, date_text(event.time), time_text(event.time), text);
+            show_serial_text(pane, text);
+            continue;
+        }
+        std::string note;
+        if (event.kind == SerialEvent::Kind::kNotSent) {
+            note = translate(Text::kSerialNotSent, {port});
+        } else {
+            pane.serial_state = event.state;
+            pane.serial_error = event.error;
+            state_changed = true;
+            note = event.state == SerialState::kConnected ? translate(Text::kSerialConnected, {describe(pane.serial_config)})
+                                                          : to_utf8(title_of(pane));
+        }
+        add_serial_note(pane, "--- " + note + " ---", "\x1b[0;93m", event.time);
+    }
+    repaint(pane);
+    if (state_changed && pane.id == active_id_) update_window_title();
+    if (GetTickCount64() - last_paint_ >= kFrameMs) UpdateWindow(window_);
+}
+
+void App::edit_line(Pane& pane, VTermKey key) {
+    LineEditor& editor = pane.editor;
+    switch (key) {
+        case VTERM_KEY_ENTER: send_line(pane); break;
+        case VTERM_KEY_BACKSPACE: editor.backspace(); break;
+        case VTERM_KEY_DEL: editor.erase(); break;
+        case VTERM_KEY_LEFT: editor.left(); break;
+        case VTERM_KEY_RIGHT: editor.right(); break;
+        case VTERM_KEY_HOME: editor.home(); break;
+        case VTERM_KEY_END: editor.end(); break;
+        case VTERM_KEY_UP: editor.previous(); break;
+        case VTERM_KEY_DOWN: editor.next(); break;
+        case VTERM_KEY_ESCAPE: editor.clear(); break;
+        default: return;
+    }
+    repaint(pane);
+}
+
+void App::send_line(Pane& pane) {
+    if (pane.serial_state != SerialState::kConnected) {
+        MessageBeep(MB_ICONWARNING);  // the line stays in the field
+        return;
+    }
+    std::string line = pane.editor.take();
+    if (pane.serial_config.show_sent && !line.empty()) {
+        SYSTEMTIME now;
+        GetLocalTime(&now);
+        add_serial_note(pane, "> " + line, "\x1b[0;96m", now);
+    }
+    pane.serial->write(line + line_end_bytes(pane.serial_config.line_end));
+    before_input(pane);
 }
 
 // ---------------------------------------------------------------- Session
@@ -473,6 +781,11 @@ bool App::restore_session(int show) {
         next_id_ = std::max(next_id_, saved.id + 1);
         std::wstring directory = to_wide(saved.directory);
         if (!directory_exists(directory)) directory.clear();
+        if (is_port_name(saved.serial_port)) {
+            open_serial_pane(saved.id, layout_.rect_of(saved.id), directory, saved.history,
+                             load_serial_config(saved.serial_port));
+            continue;
+        }
         // A pane that did not start is removed; the error has already been shown.
         if (!open_pane(saved.id, layout_.rect_of(saved.id), directory, saved.history)) layout_.close(saved.id);
     }
@@ -499,9 +812,16 @@ void App::save_session() {
     session.layout = layout_.serialize();
     session.active_id = active_id_;
     for (auto& [pane_id, pane] : panes_) {
-        session.panes.push_back({pane_id, to_utf8(directory_of(*pane)),
-                                 pane->recalling ? pane->recalled_history
-                                                 : without_hidden_commands(pane->screen->history_text()), {}});
+        SavedPane saved = {pane_id, to_utf8(directory_of(*pane)), {}, {}, {}};
+        if (pane->serial) {
+            saved.history = pane->screen->history_text();
+            saved.serial_port = pane->serial_config.port;
+            save_sent_lines(saved.serial_port, pane->editor.history());
+        } else {
+            saved.history = pane->recalling ? pane->recalled_history
+                                            : without_hidden_commands(pane->screen->history_text());
+        }
+        session.panes.push_back(std::move(saved));
     }
     session.panes.front().commands = commands_;  // one list for all panes
     if (save_session_text(serialize_session(session))) session_dirty_ = false;
@@ -529,6 +849,10 @@ void App::send_key(VTermKey key, VTermModifier modifiers) {
     }
     for_input_targets([&](Pane& pane) {
         if (pane.finished) return;
+        if (pane.serial) {
+            edit_line(pane, key);
+            return;
+        }
         before_input(pane);
         pane.screen->send_key(key, modifiers);
     });
@@ -547,6 +871,13 @@ void App::type_character(wchar_t unit, bool alt) {
     high_surrogate_ = 0;
     for_input_targets([&](Pane& pane) {
         if (pane.finished) return;
+        if (pane.serial) {
+            // Nothing goes to the port without Enter, so control characters are ignored.
+            if (alt || code_point < 0x20 || code_point == 0x7F) return;
+            pane.editor.insert(static_cast<char32_t>(code_point));
+            repaint(pane);
+            return;
+        }
         before_input(pane);
         pane.screen->send_char(code_point, alt);
     });
@@ -586,8 +917,27 @@ void App::paste() {
 
 void App::paste_text(const std::u32string& text) {
     if (text.empty()) return;
+    std::vector<std::u32string> lines = split_lines(text);
+    bool to_port = false;
+    for_input_targets([&](Pane& pane) { to_port = to_port || pane.serial; });
+    if (to_port && lines.size() > 1) {
+        std::wstring question = text_of(Text::kConfirmPaste, {std::to_string(lines.size())});
+        if (MessageBoxW(window_, question.c_str(), kAppName, MB_OKCANCEL | MB_ICONWARNING) != IDOK) return;
+    }
     for_input_targets([&](Pane& pane) {
         if (pane.finished) return;
+        if (pane.serial) {
+            if (lines.size() > 1 && pane.serial_state != SerialState::kConnected) {
+                MessageBeep(MB_ICONWARNING);
+                return;
+            }
+            for (const std::u32string& line : lines) {
+                pane.editor.insert(line);
+                if (lines.size() > 1) send_line(pane);
+            }
+            repaint(pane);
+            return;
+        }
         before_input(pane);
         pane.screen->paste(text);
     });
@@ -607,7 +957,7 @@ void App::right_click(int x_pos, int y_pos) {
     Pane* pane = find(zoomed_id_ ? zoomed_id_ : layout_.pane_at(x_pos, y_pos));
     if (!pane) return;
     set_active(pane->id);
-    bool on_text = renderer_.grid_rect(pane->rect).contains(x_pos, y_pos);
+    bool on_text = over_text(*pane, x_pos, y_pos);
     if (!on_text || pressed(VK_CONTROL)) {
         show_menu(x_pos, y_pos);
     } else if (forward_mouse(*pane, x_pos, y_pos, 3, true)) {
@@ -621,7 +971,7 @@ void App::right_click(int x_pos, int y_pos) {
 void App::middle_click(int x_pos, int y_pos) {
     if (drag_ != Drag::kNone) return;
     Pane* pane = find(zoomed_id_ ? zoomed_id_ : layout_.pane_at(x_pos, y_pos));
-    if (!pane || !renderer_.grid_rect(pane->rect).contains(x_pos, y_pos)) return;
+    if (!pane || !over_text(*pane, x_pos, y_pos)) return;
     set_active(pane->id);
     if (forward_mouse(*pane, x_pos, y_pos, 2, true)) {
         forward_mouse(*pane, x_pos, y_pos, 2, false);
@@ -653,9 +1003,11 @@ bool App::application_key(WPARAM key, bool control, bool shift, bool alt) {
         switch (key) {
             case 'O': split(SplitKind::kTopBottom); return true;
             case 'E': split(SplitKind::kLeftRight); return true;
-            case 'W': close_pane(active_id_); return true;
+            case 'W': close_port_or_pane(); return true;
             case 'X': toggle_zoom(); return true;
             case 'C': copy(); return true;
+            case 'S': open_last_port(); return true;
+            case 'R': if (!pane->serial) return false; reconnect_port(*pane); return true;
             case 'V': paste(); return true;
             case VK_HOME: pane->screen->scroll_to(pane->screen->scrollback_size()); repaint(*pane); return true;
             case VK_END: pane->screen->scroll_to(0); repaint(*pane); return true;
@@ -720,14 +1072,14 @@ bool App::key_down(const MSG& message) {
 // ---------------------------------------------------------------- Mouse
 
 TextPosition App::text_position(const Pane& pane, int x_pos, int y_pos) const {
-    PaneRect grid = renderer_.grid_rect(pane.rect);
+    PaneRect grid = renderer_.grid_rect(output_rect(pane));
     int column = std::clamp((x_pos - grid.left) / renderer_.cell_width(), 0, pane.screen->columns() - 1);
     int row = std::clamp((y_pos - grid.top) / renderer_.cell_height(), 0, pane.screen->rows() - 1);
     return {pane.screen->view_top() + row, column};
 }
 
 bool App::forward_mouse(Pane& pane, int x_pos, int y_pos, int button, bool is_pressed) {
-    if (pane.screen->mouse_mode() == VTERM_PROP_MOUSE_NONE || pressed(VK_SHIFT) || pane.finished) return false;
+    if (pane.serial || pane.screen->mouse_mode() == VTERM_PROP_MOUSE_NONE || pressed(VK_SHIFT) || pane.finished) return false;
     TextPosition position = text_position(pane, x_pos, y_pos);
     pane.screen->send_mouse(static_cast<int>(position.line - pane.screen->view_top()), position.column, button,
                             is_pressed, current_modifiers());
@@ -748,15 +1100,19 @@ void App::mouse_down(int x_pos, int y_pos, bool double_click) {
     if (!pane) return;
     set_active(pane_id);
     drag_pane_ = pane_id;
-    if (renderer_.scrollbar_rect(pane->rect).contains(x_pos, y_pos)) {
-        PaneRect thumb = renderer_.scrollbar_thumb(pane->rect, *pane->screen);
+    if (pane->serial && renderer_.button_rect(pane->rect, text_of(Text::kSerialReconnect)).contains(x_pos, y_pos)) {
+        if (!double_click) reconnect_port(*pane);
+        return;
+    }
+    if (renderer_.scrollbar_rect(output_rect(*pane)).contains(x_pos, y_pos)) {
+        PaneRect thumb = renderer_.scrollbar_thumb(output_rect(*pane), *pane->screen);
         drag_ = Drag::kScrollbar;
         drag_offset_ = y_pos >= thumb.top && y_pos < thumb.bottom ? y_pos - thumb.top : thumb.height() / 2;
         SetCapture(window_);
         drag_scrollbar(y_pos);
         return;
     }
-    if (!renderer_.grid_rect(pane->rect).contains(x_pos, y_pos)) return;
+    if (!renderer_.grid_rect(output_rect(*pane)).contains(x_pos, y_pos)) return;
     SetCapture(window_);
     if (forward_mouse(*pane, x_pos, y_pos, 1, true)) {
         drag_ = Drag::kProgram;
@@ -791,8 +1147,8 @@ void App::extend_selection(int x_pos, int y_pos) {
 void App::drag_scrollbar(int y_pos) {
     Pane* pane = find(drag_pane_);
     if (!pane) return;
-    PaneRect track = renderer_.scrollbar_rect(pane->rect);
-    int travel = track.height() - renderer_.scrollbar_thumb(pane->rect, *pane->screen).height();
+    PaneRect track = renderer_.scrollbar_rect(output_rect(*pane));
+    int travel = track.height() - renderer_.scrollbar_thumb(output_rect(*pane), *pane->screen).height();
     if (travel <= 0) return;
     int above = MulDiv(std::clamp(y_pos - drag_offset_ - track.top, 0, travel), pane->screen->scrollback_size(), travel);
     pane->screen->scroll_to(pane->screen->scrollback_size() - above);
@@ -845,7 +1201,7 @@ void App::mouse_wheel(int x_pos, int y_pos, int delta) {
     if (!notches) return;
     for (int i = 0; i < std::abs(notches); i++) {
         if (forward_mouse(*pane, x_pos, y_pos, notches > 0 ? 4 : 5, true)) continue;
-        if (pane->screen->alternate_screen() && !pane->finished) {
+        if (pane->session && pane->screen->alternate_screen() && !pane->finished) {
             for (int step = 0; step < kWheelLines; step++)
                 pane->screen->send_key(notches > 0 ? VTERM_KEY_UP : VTERM_KEY_DOWN, VTERM_MOD_NONE);
         } else {
@@ -867,7 +1223,9 @@ void App::show_menu(int x_pos, int y_pos) {
     AppendMenuW(menu, MF_STRING | (broadcast_ ? MF_CHECKED : 0), kMenuBroadcast,
                 (text_of(Text::kMenuBroadcast) + (broadcast_ ? L"\tAlt+O" : L"\tAlt+A")).c_str());
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, kMenuClose, (text_of(Text::kMenuClose) + L"\tCtrl+Shift+W").c_str());
+    AppendMenuW(menu, MF_STRING, kMenuClose,
+                ((active()->serial ? text_of(Text::kMenuSerialClose, {active()->serial_config.port}) : text_of(Text::kMenuClose)) +
+                 L"\tCtrl+Shift+W").c_str());
     std::vector<LanguageInfo> languages = available_languages();
     std::string saved = saved_language();
     HMENU language_menu = CreatePopupMenu();
@@ -881,6 +1239,26 @@ void App::show_menu(int x_pos, int y_pos) {
                 text_of(Text::kMenuLanguage).c_str());
     InsertMenuW(menu, kMenuClose, MF_BYCOMMAND | MF_STRING | (session_enabled() ? MF_CHECKED : 0), kMenuSession,
                 text_of(Text::kMenuSession).c_str());
+    HMENU serial_menu = CreatePopupMenu();
+    std::vector<SerialPort> ports = available_serial_ports();
+    std::string last_port = last_serial_port();
+    if (!last_port.empty())
+        AppendMenuW(serial_menu, MF_STRING, kMenuSerialLast,
+                    (text_of(Text::kMenuSerialLast, {last_port}) + L"\tCtrl+Shift+S").c_str());
+    if (active()->serial)
+        AppendMenuW(serial_menu, MF_STRING, kMenuSerialReconnect,
+                    (text_of(Text::kSerialReconnect) + L"\tCtrl+Shift+R").c_str());
+    if (!last_port.empty() || active()->serial) AppendMenuW(serial_menu, MF_SEPARATOR, 0, nullptr);
+    if (ports.size() > kMenuLanguageAuto - kMenuSerialFirst) ports.resize(kMenuLanguageAuto - kMenuSerialFirst);
+    for (size_t i = 0; i < ports.size(); i++) {
+        bool open = active()->serial && active()->serial_config.port == ports[i].name;
+        std::wstring name = to_wide(ports[i].name) + (ports[i].description.empty() ? L"" : L" - " + ports[i].description);
+        AppendMenuW(serial_menu, MF_STRING | (open ? MF_CHECKED : 0), kMenuSerialFirst + i, name.c_str());
+    }
+    if (!ports.empty()) AppendMenuW(serial_menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(serial_menu, MF_STRING, kMenuSerialSettings, text_of(Text::kMenuSerialSettings).c_str());
+    InsertMenuW(menu, kMenuSplitTopBottom, MF_BYCOMMAND | MF_POPUP, reinterpret_cast<UINT_PTR>(serial_menu),
+                text_of(Text::kMenuSerial).c_str());
     POINT point = {x_pos, y_pos};
     ClientToScreen(window_, &point);
     UINT chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, point.x, point.y, 0, window_, nullptr);
@@ -889,14 +1267,19 @@ void App::show_menu(int x_pos, int y_pos) {
     if (chosen == kMenuLanguageAuto) choose_language("");
     if (chosen >= kMenuLanguageFirst && chosen - kMenuLanguageFirst < languages.size())
         choose_language(languages[chosen - kMenuLanguageFirst].code);
+    if (chosen >= kMenuSerialFirst && chosen - kMenuSerialFirst < ports.size())
+        open_port(load_serial_config(ports[chosen - kMenuSerialFirst].name));
     switch (chosen) {
+        case kMenuSerialLast: open_last_port(); break;
+        case kMenuSerialReconnect: if (active()->serial) reconnect_port(*active()); break;
+        case kMenuSerialSettings: edit_port(); break;
         case kMenuCopy: copy(); break;
         case kMenuPaste: paste(); break;
         case kMenuSplitTopBottom: split(SplitKind::kTopBottom); break;
         case kMenuSplitLeftRight: split(SplitKind::kLeftRight); break;
         case kMenuZoom: toggle_zoom(); break;
         case kMenuBroadcast: set_broadcast(!broadcast_); break;
-        case kMenuClose: close_pane(active_id_); break;
+        case kMenuClose: close_port_or_pane(); break;
         case kMenuSession:
             enable_session(!session_enabled());
             save_session();
@@ -914,8 +1297,12 @@ void App::choose_language(const std::string& code) {
 // ---------------------------------------------------------------- Output and drawing
 
 void App::receive_output(int pane_id) {
-    Pane* pane = find(pane_id);
+    Pane* pane = find_with_covered(pane_id);
     if (!pane) return;
+    if (pane->serial) {
+        receive_serial(*pane);
+        return;
+    }
     std::string output = pane->session->take_output();
     if (output.empty()) return;
     std::string previous_title = pane->screen->title();
@@ -935,7 +1322,11 @@ void App::receive_output(int pane_id) {
 
 void App::program_exited(int pane_id, DWORD exit_code) {
     Pane* pane = find(pane_id);
-    if (!pane) return;
+    if (!pane) {
+        for (auto& [port_id, shown] : panes_)
+            if (shown->covered && shown->covered->id == pane_id) shown->covered.reset();
+        return;
+    }
     receive_output(pane_id);
     if (exit_code == 0 || GetTickCount64() - pane->start_time > kQuickExitMs) {
         close_pane(pane_id);
@@ -987,9 +1378,14 @@ void App::paint() {
         for (auto& [pane_id, pane] : panes_) {
             if (zoomed_id_ && pane_id != zoomed_id_) continue;
             if (!pane->dirty && !frame_dirty_) continue;
-            std::wstring title = pane->screen->title().empty() ? pane->fallback_title : to_wide(pane->screen->title());
-            renderer_.draw_pane(buffer_context_, {pane->screen.get(), pane->rect, title,
-                                                  focused_ && pane_id == active_id_, focused_ && broadcast_});
+            PaneView view = {pane->screen.get(), pane->rect, title_of(*pane), focused_ && pane_id == active_id_,
+                             focused_ && broadcast_, nullptr, L"", L""};
+            if (pane->serial) {
+                view.input = &pane->editor;
+                view.prompt = to_wide(pane->serial_config.port) + L"> ";
+                view.button = text_of(Text::kSerialReconnect);
+            }
+            renderer_.draw_pane(buffer_context_, view);
             pane->dirty = false;
         }
         frame_dirty_ = false;
@@ -1004,7 +1400,7 @@ void App::paint() {
 void App::update_window_title() {
     Pane* pane = active();
     if (!pane) return;
-    std::wstring title = pane->screen->title().empty() ? pane->fallback_title : to_wide(pane->screen->title());
+    std::wstring title = title_of(*pane);
     title += std::wstring(L" - ") + kAppName + L" " + kVersion + L" " + kPlatform;
     if (zoomed_id_) title += L" [" + text_of(Text::kTitleZoomed, {std::to_string(panes_.size())}) + L"]";
     if (broadcast_) title += L" [" + text_of(Text::kTitleBroadcast) + L"]";
@@ -1084,7 +1480,7 @@ LRESULT App::handle(UINT message, WPARAM wide, LPARAM low) {
                 GetCursorPos(&point);
                 ScreenToClient(window_, &point);
                 if (!pane) return 0;
-                PaneRect grid = renderer_.grid_rect(pane->rect);
+                PaneRect grid = renderer_.grid_rect(output_rect(*pane));
                 if (point.y < grid.top) pane->screen->scroll_by(1);
                 else if (point.y >= grid.bottom) pane->screen->scroll_by(-1);
                 else return 0;
@@ -1100,7 +1496,7 @@ LRESULT App::handle(UINT message, WPARAM wide, LPARAM low) {
                 Pane* pane = find(zoomed_id_ ? zoomed_id_ : layout_.pane_at(point.x, point.y));
                 const wchar_t* shape = IDC_ARROW;
                 if (node) shape = node->kind == SplitKind::kLeftRight ? IDC_SIZEWE : IDC_SIZENS;
-                else if (pane && renderer_.grid_rect(pane->rect).contains(point.x, point.y)) shape = IDC_IBEAM;
+                else if (pane && over_text(*pane, point.x, point.y)) shape = IDC_IBEAM;
                 SetCursor(LoadCursorW(nullptr, shape));
                 return TRUE;
             }

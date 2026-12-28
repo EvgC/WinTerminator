@@ -1,0 +1,18 @@
+# Menu only; the other texts are shown in English. All keys are in template.txt.
+
+language.name = עברית
+menu.copy = העתק
+menu.paste = הדבק
+menu.split_top_bottom = פיצול למעלה/למטה
+menu.split_left_right = פיצול שמאל/ימין
+menu.zoom = הגדל חלונית
+menu.broadcast = הקלדה בכל החלוניות
+menu.language = שפה (Language)
+menu.language_auto = כמו ב-Windows
+menu.session = שחזור החלוניות בהפעלה
+menu.close = סגור חלונית
+menu.serial = יציאת COM
+menu.serial_last = פתח %1
+menu.serial_settings = הגדרות...
+menu.serial_close = סגור %1
+serial.reconnect = חיבור מחדש

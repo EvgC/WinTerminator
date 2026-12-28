@@ -1,0 +1,18 @@
+# Menu only; the other texts are shown in English. All keys are in template.txt.
+
+language.name = Deutsch
+menu.copy = Kopieren
+menu.paste = Einfügen
+menu.split_top_bottom = Oben/unten teilen
+menu.split_left_right = Links/rechts teilen
+menu.zoom = Bereich maximieren
+menu.broadcast = In allen Bereichen tippen
+menu.language = Sprache (Language)
+menu.language_auto = Wie in Windows
+menu.session = Sitzung beim Start wiederherstellen
+menu.close = Bereich schließen
+menu.serial = COM-Port
+menu.serial_last = %1 öffnen
+menu.serial_settings = Einstellungen...
+menu.serial_close = %1 schließen
+serial.reconnect = Neu verbinden

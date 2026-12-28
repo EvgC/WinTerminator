@@ -1,0 +1,18 @@
+# Menu only; the other texts are shown in English. All keys are in template.txt.
+
+language.name = Polski
+menu.copy = Kopiuj
+menu.paste = Wklej
+menu.split_top_bottom = Podziel góra/dół
+menu.split_left_right = Podziel lewo/prawo
+menu.zoom = Maksymalizuj panel
+menu.broadcast = Pisz we wszystkich panelach
+menu.language = Język (Language)
+menu.language_auto = Tak jak w Windows
+menu.session = Przywracaj sesję przy starcie
+menu.close = Zamknij panel
+menu.serial = Port COM
+menu.serial_last = Otwórz %1
+menu.serial_settings = Ustawienia...
+menu.serial_close = Zamknij %1
+serial.reconnect = Połącz ponownie

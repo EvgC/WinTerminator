@@ -39,6 +39,9 @@ public:
     // Returns the pane that should get focus (0 if none are left).
     int close(int pane_id);
 
+    // Gives the pane another id, its place stays.
+    void replace_id(int pane_id, int new_pane_id);
+
     int neighbour(int pane_id, Direction direction) const;
     bool move_divider_by_key(int pane_id, Direction direction, int delta);
     LayoutNode* divider_at(int x_pos, int y_pos, int tolerance) const;

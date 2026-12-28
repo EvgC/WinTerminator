@@ -1,0 +1,18 @@
+# Menu only; the other texts are shown in English. All keys are in template.txt.
+
+language.name = Українська
+menu.copy = Копіювати
+menu.paste = Вставити
+menu.split_top_bottom = Розділити зверху/знизу
+menu.split_left_right = Розділити зліва/справа
+menu.zoom = Розгорнути панель
+menu.broadcast = Введення в усі панелі
+menu.language = Мова (Language)
+menu.language_auto = Як у Windows
+menu.session = Відновлювати сеанс під час запуску
+menu.close = Закрити панель
+menu.serial = COM-порт
+menu.serial_last = Відкрити %1
+menu.serial_settings = Налаштування...
+menu.serial_close = Закрити %1
+serial.reconnect = Перепідключити

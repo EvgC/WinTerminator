@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "layout.h"
+#include "line_editor.h"
 #include "terminal_screen.h"
 
 struct PaneView {
@@ -16,6 +17,10 @@ struct PaneView {
     std::wstring title;
     bool active;     // the pane has input focus
     bool receiving;  // receives input in broadcast mode
+    // Only for panes with a COM port.
+    const LineEditor* input = nullptr;  // input field at the bottom
+    std::wstring prompt;                // text before the input field
+    std::wstring button;                // button at the right of the title
 };
 
 class Renderer {
@@ -27,16 +32,21 @@ public:
     int cell_height() const { return cell_height_; }
     int title_height() const { return title_height_; }
 
-    // Rectangles of the pane parts.
+    int input_height() const { return cell_height_ + scaled(9); }
+
+    // Rectangles of the pane parts. The pane is given without the input field.
     PaneRect grid_rect(const PaneRect& pane) const;
     PaneRect scrollbar_rect(const PaneRect& pane) const;
     PaneRect scrollbar_thumb(const PaneRect& pane, const TerminalScreen& screen) const;
+
+    PaneRect button_rect(const PaneRect& pane, const std::wstring& caption) const;
 
     void draw_pane(HDC context, const PaneView& view);
 
 private:
     void release_fonts();
     void draw_row(HDC context, const TerminalScreen& screen, int row, int left, int top);
+    void draw_input(HDC context, const PaneView& view, const PaneRect& field);
     void draw_cursor(HDC context, const PaneView& view, const PaneRect& grid);
     void draw_run(HDC context, const std::vector<Cell>& cells, int from, int to, int left, int top,
                   COLORREF foreground, COLORREF background);

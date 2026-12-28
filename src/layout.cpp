@@ -103,6 +103,10 @@ int Layout::close(int pane_id) {
     return focus_id;
 }
 
+void Layout::replace_id(int pane_id, int new_pane_id) {
+    if (LayoutNode* node = find(root_.get(), pane_id)) node->pane_id = new_pane_id;
+}
+
 std::vector<int> Layout::pane_ids() const {
     std::vector<int> ids;
     std::function<void(const LayoutNode*)> visit = [&](const LayoutNode* node) {

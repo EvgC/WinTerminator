@@ -3,6 +3,9 @@
 // Saved settings and translation files on disk.
 #pragma once
 #include <string>
+#include <vector>
+
+#include "serial_config.h"
 
 // Loads lang\*.lang from the folder of the exe and selects the saved language.
 void initialize_language();
@@ -24,3 +27,13 @@ int recall_limit();
 // Text of the saved session, empty if there is none.
 std::string load_session_text();
 bool save_session_text(const std::string& text);
+
+// Settings of every COM port are separate. A new port gets the default ones.
+SerialConfig load_serial_config(const std::string& port);
+void save_serial_config(const SerialConfig& config);
+// The port opened last, empty if there was none.
+std::string last_serial_port();
+
+// Lines sent to the port. They are kept only while the session is saved; lines starting with a space are skipped.
+std::vector<std::string> load_sent_lines(const std::string& port);
+void save_sent_lines(const std::string& port, const std::vector<std::string>& lines);

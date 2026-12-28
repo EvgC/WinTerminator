@@ -10,6 +10,7 @@ struct SavedPane {
     std::string directory;  // empty = unknown
     std::string history;    // plain text, lines separated by \n
     std::vector<std::string> commands;  // typed commands, the newest is last
+    std::string serial_port;            // "COM4"; empty for a pane with a program
 };
 
 struct SavedSession {

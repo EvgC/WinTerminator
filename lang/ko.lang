@@ -1,0 +1,18 @@
+# Menu only; the other texts are shown in English. All keys are in template.txt.
+
+language.name = 한국어
+menu.copy = 복사
+menu.paste = 붙여넣기
+menu.split_top_bottom = 위/아래로 나누기
+menu.split_left_right = 왼쪽/오른쪽으로 나누기
+menu.zoom = 창 최대화
+menu.broadcast = 모든 창에 입력
+menu.language = 언어 (Language)
+menu.language_auto = Windows와 동일
+menu.session = 시작할 때 세션 복원
+menu.close = 창 닫기
+menu.serial = COM 포트
+menu.serial_last = %1 열기
+menu.serial_settings = 설정...
+menu.serial_close = %1 닫기
+serial.reconnect = 다시 연결

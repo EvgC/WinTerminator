@@ -7,8 +7,9 @@
 #include <cstdlib>
 
 namespace {
-constexpr char kHeader[] = "WinTerminator session 2";
-constexpr char kOldHeader[] = "WinTerminator session 1";  // has no commands
+constexpr char kHeader[] = "WinTerminator session 3";
+constexpr char kHeader2[] = "WinTerminator session 2";  // has no COM ports
+constexpr char kHeader1[] = "WinTerminator session 1";  // has no commands
 
 std::string single_line(std::string text) {
     std::replace(text.begin(), text.end(), '\n', ' ');
@@ -130,6 +131,7 @@ std::string serialize_session(const SavedSession& session) {
         if (lines) output += pane.history + "\n";
         output += "commands " + std::to_string(pane.commands.size()) + "\n";
         for (const std::string& command : pane.commands) output += single_line(command) + "\n";
+        output += "serial " + single_line(pane.serial_port) + "\n";
     }
     return output;
 }
@@ -139,8 +141,8 @@ bool parse_session(const std::string& text, SavedSession& session) {
     LineReader reader(text);
     std::string line;
     int maximized = 0, pane_count = 0;
-    if (!reader.next(line) || (line != kHeader && line != kOldHeader)) return false;
-    bool has_commands = line == kHeader;
+    if (!reader.next(line) || (line != kHeader && line != kHeader2 && line != kHeader1)) return false;
+    bool has_ports = line == kHeader, has_commands = line != kHeader1;
     if (!reader.field("command", session.command) || !reader.field("window", line)) return false;
     if (std::sscanf(line.c_str(), "%d %d %d %d", &session.left, &session.top, &session.right, &session.bottom) != 4)
         return false;
@@ -165,6 +167,7 @@ bool parse_session(const std::string& text, SavedSession& session) {
             if (!reader.next(line)) return false;
             add_command(pane.commands, line);
         }
+        if (has_ports && !reader.field("serial", pane.serial_port)) return false;
         session.panes.push_back(std::move(pane));
     }
     return true;

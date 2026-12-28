@@ -15,6 +15,9 @@ constexpr wchar_t kLanguageKey[] = L"language";
 constexpr wchar_t kSessionKey[] = L"restore_session";
 constexpr DWORD kMaxLanguageFile = 256 * 1024;
 constexpr DWORD kMaxSessionFile = 256 * 1024 * 1024;
+constexpr DWORD kMaxSentFile = 16 * 1024 * 1024;
+constexpr wchar_t kSerialSection[] = L"serial";
+constexpr wchar_t kLastPortKey[] = L"last_port";
 
 std::wstring environment_value(const wchar_t* name) {
     DWORD size = GetEnvironmentVariableW(name, nullptr, 0);
@@ -30,11 +33,11 @@ std::wstring settings_folder() {
     return folder.empty() ? folder : folder + L"\\WinTerminator";
 }
 
-bool save_setting(const wchar_t* key, const std::wstring& value) {
+bool save_setting(const wchar_t* key, const std::wstring& value, const wchar_t* section = kSection) {
     std::wstring folder = settings_folder();
     if (folder.empty()) return false;
     CreateDirectoryW(folder.c_str(), nullptr);
-    return WritePrivateProfileStringW(kSection, key, value.c_str(), (folder + L"\\settings.ini").c_str());
+    return WritePrivateProfileStringW(section, key, value.c_str(), (folder + L"\\settings.ini").c_str());
 }
 
 std::wstring executable_folder() {
@@ -66,6 +69,34 @@ std::string read_file(const std::wstring& path, DWORD max_size) {
     }
     CloseHandle(file);
     return text;
+}
+
+// Writes to a temporary file first: a crash must not damage the previous contents.
+bool write_file(const std::wstring& path, const std::string& text) {
+    std::wstring temporary = path + L".new";
+    HANDLE file = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    bool saved = WriteFile(file, text.data(), static_cast<DWORD>(text.size()), &written, nullptr) &&
+                 written == text.size();
+    CloseHandle(file);
+    if (saved) saved = MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
+    if (!saved) DeleteFileW(temporary.c_str());
+    return saved;
+}
+
+std::wstring sent_file(const std::string& port) {
+    return settings_folder() + L"\\sent_" + std::wstring(port.begin(), port.end()) + L".txt";
+}
+
+void delete_sent_files() {
+    std::wstring folder = settings_folder() + L"\\";
+    WIN32_FIND_DATAW found;
+    HANDLE search = FindFirstFileW((folder + L"sent_COM*.txt").c_str(), &found);
+    if (search == INVALID_HANDLE_VALUE) return;
+    do DeleteFileW((folder + found.cFileName).c_str());
+    while (FindNextFileW(search, &found));
+    FindClose(search);
 }
 
 void load_language_files() {
@@ -121,7 +152,9 @@ bool session_enabled() {
 
 void enable_session(bool enabled) {
     save_setting(kSessionKey, enabled ? L"1" : L"0");
-    if (!enabled) DeleteFileW((settings_folder() + L"\\session.txt").c_str());
+    if (enabled) return;
+    DeleteFileW((settings_folder() + L"\\session.txt").c_str());
+    delete_sent_files();
 }
 
 int recall_limit() {
@@ -138,15 +171,81 @@ bool save_session_text(const std::string& text) {
     std::wstring folder = settings_folder();
     if (folder.empty() || text.size() > kMaxSessionFile) return false;
     CreateDirectoryW(folder.c_str(), nullptr);
-    // Write to a temporary file first: a crash must not damage the previous session.
-    std::wstring path = folder + L"\\session.txt", temporary = path + L".new";
-    HANDLE file = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return false;
-    DWORD written = 0;
-    bool saved = WriteFile(file, text.data(), static_cast<DWORD>(text.size()), &written, nullptr) &&
-                 written == text.size();
-    CloseHandle(file);
-    if (saved) saved = MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
-    if (!saved) DeleteFileW(temporary.c_str());
-    return saved;
+    return write_file(folder + L"\\session.txt", text);
+}
+
+SerialConfig load_serial_config(const std::string& port) {
+    SerialConfig config;
+    config.port = port;
+    std::wstring folder = settings_folder(), section(port.begin(), port.end());
+    if (folder.empty()) return config;
+    auto number = [&](const wchar_t* key, int standard) {
+        return static_cast<int>(GetPrivateProfileIntW(section.c_str(), key, standard, (folder + L"\\settings.ini").c_str()));
+    };
+    config.baud = std::clamp(number(L"baud", config.baud), 50, 20000000);
+    config.data_bits = number(L"data_bits", config.data_bits) == 7 ? 7 : 8;
+    config.parity = "NEO"[std::clamp(number(L"parity", 0), 0, 2)];
+    config.stop_bits = number(L"stop_bits", config.stop_bits) == 2 ? 2 : 1;
+    config.flow = static_cast<SerialFlow>(std::clamp(number(L"flow", 0), 0, 2));
+    config.line_end = static_cast<SerialLineEnd>(std::clamp(number(L"line_end", 0), 0, 3));
+    config.show_time = number(L"show_time", 1) != 0;
+    config.show_sent = number(L"show_sent", 1) != 0;
+    config.write_log = number(L"write_log", 1) != 0;
+    std::wstring value(4096, L'\0');
+    value.resize(GetPrivateProfileStringW(section.c_str(), L"log_folder", L"", value.data(),
+                                          static_cast<DWORD>(value.size()), (folder + L"\\settings.ini").c_str()));
+    std::string escaped;
+    for (wchar_t symbol : value) escaped += symbol < 0x80 ? static_cast<char>(symbol) : '?';
+    std::string log_folder = unescape_value(escaped);
+    if (is_full_path(log_folder)) config.log_folder = log_folder;
+    return config;
+}
+
+void save_serial_config(const SerialConfig& config) {
+    std::wstring section(config.port.begin(), config.port.end());
+    auto save = [&](const wchar_t* key, int value) { save_setting(key, std::to_wstring(value), section.c_str()); };
+    save(L"baud", config.baud);
+    save(L"data_bits", config.data_bits);
+    save(L"parity", config.parity == 'E' ? 1 : config.parity == 'O' ? 2 : 0);
+    save(L"stop_bits", config.stop_bits);
+    save(L"flow", static_cast<int>(config.flow));
+    save(L"line_end", static_cast<int>(config.line_end));
+    save(L"show_time", config.show_time);
+    save(L"show_sent", config.show_sent);
+    save(L"write_log", config.write_log);
+    std::string log_folder = escape_value(config.log_folder);
+    save_setting(L"log_folder", std::wstring(log_folder.begin(), log_folder.end()), section.c_str());
+    save_setting(kLastPortKey, section, kSerialSection);
+}
+
+std::string last_serial_port() {
+    std::wstring folder = settings_folder();
+    if (folder.empty()) return {};
+    wchar_t value[32] = {};
+    GetPrivateProfileStringW(kSerialSection, kLastPortKey, L"", value, 32, (folder + L"\\settings.ini").c_str());
+    std::string port;
+    for (const wchar_t* symbol = value; *symbol; symbol++) port += *symbol < 0x80 ? static_cast<char>(*symbol) : '?';
+    return is_port_name(port) ? port : std::string();
+}
+
+std::vector<std::string> load_sent_lines(const std::string& port) {
+    std::vector<std::string> lines;
+    if (!is_port_name(port) || !session_enabled()) return lines;
+    std::string text = read_file(sent_file(port), kMaxSentFile);
+    for (size_t position = 0; position < text.size();) {
+        size_t end = std::min(text.find('\n', position), text.size());
+        add_command(lines, text.substr(position, end - position));
+        position = end + 1;
+    }
+    return lines;
+}
+
+void save_sent_lines(const std::string& port, const std::vector<std::string>& lines) {
+    std::wstring folder = settings_folder();
+    if (folder.empty() || !is_port_name(port) || !session_enabled()) return;
+    std::string text;
+    for (const std::string& line : lines)
+        if (line[0] != ' ') text += line + "\n";
+    CreateDirectoryW(folder.c_str(), nullptr);
+    write_file(sent_file(port), text);
 }

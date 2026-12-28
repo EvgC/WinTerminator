@@ -14,6 +14,10 @@ constexpr COLORREF kCursorColor = RGB(230, 230, 230);
 constexpr COLORREF kTitleActive = RGB(176, 32, 40);
 constexpr COLORREF kTitleReceiving = RGB(24, 98, 160);
 constexpr COLORREF kTitleInactive = RGB(62, 66, 74);
+constexpr COLORREF kButton = RGB(86, 92, 104);
+constexpr COLORREF kInputBackground = RGB(30, 32, 38);
+constexpr COLORREF kInputBorder = RGB(90, 94, 102);
+constexpr COLORREF kPrompt = RGB(120, 190, 255);
 constexpr COLORREF kScrollTrack = RGB(24, 24, 24);
 constexpr COLORREF kScrollThumb = RGB(96, 96, 96);
 
@@ -230,9 +234,52 @@ void Renderer::draw_cursor(HDC context, const PaneView& view, const PaneRect& gr
     }
 }
 
+PaneRect Renderer::button_rect(const PaneRect& pane, const std::wstring& caption) const {
+    HDC context = GetDC(nullptr);
+    HGDIOBJ previous = SelectObject(context, title_font_);
+    SIZE size = {};
+    GetTextExtentPoint32W(context, caption.data(), static_cast<int>(caption.size()), &size);
+    SelectObject(context, previous);
+    ReleaseDC(nullptr, context);
+    int right = pane.right - scaled(2);
+    return {std::max(pane.left, right - static_cast<int>(size.cx) - scaled(16)), pane.top + scaled(1), right,
+            pane.top + title_height_ - scaled(1)};
+}
+
+// One line; long text scrolls so that the cursor stays visible.
+void Renderer::draw_input(HDC context, const PaneView& view, const PaneRect& field) {
+    int saved = SaveDC(context);
+    fill_rect(context, field, kInputBackground);
+    fill_rect(context, {field.left, field.top, field.right, field.top + scaled(1)}, kInputBorder);
+    SelectObject(context, fonts_[0]);
+    SetBkMode(context, TRANSPARENT);
+    int top = field.top + scaled(5), left = field.left + scaled(4);
+    auto width_of = [&](const std::wstring& text) {
+        SIZE size = {};
+        GetTextExtentPoint32W(context, text.data(), static_cast<int>(text.size()), &size);
+        return static_cast<int>(size.cx);
+    };
+    SetTextColor(context, kPrompt);
+    TextOutW(context, left, top, view.prompt.data(), static_cast<int>(view.prompt.size()));
+    left += width_of(view.prompt);
+    IntersectClipRect(context, left, field.top, field.right, field.bottom);
+
+    const std::u32string& text = view.input->text();
+    std::wstring wide = to_wide(code_points_to_utf8(text));
+    int cursor = width_of(to_wide(code_points_to_utf8(text.substr(0, view.input->cursor()))));
+    int shift = std::max(0, cursor + cell_width_ + scaled(4) - (field.right - left));
+    SetTextColor(context, kForeground);
+    ExtTextOutW(context, left - shift, top, 0, nullptr, wide.data(), static_cast<UINT>(wide.size()), nullptr);
+    if (view.active) {
+        int position = left - shift + cursor;
+        fill_rect(context, {position, top, position + std::max(2, scaled(2)), top + cell_height_}, kCursorColor);
+    }
+    RestoreDC(context, saved);
+}
+
 void Renderer::draw_pane(HDC context, const PaneView& view) {
     const TerminalScreen& screen = *view.screen;
-    const PaneRect& pane = view.rect;
+    PaneRect pane = view.rect;
     int saved = SaveDC(context);
     IntersectClipRect(context, pane.left, pane.top, pane.right, pane.bottom);
     SetTextAlign(context, TA_LEFT | TA_TOP);
@@ -248,10 +295,23 @@ void Renderer::draw_pane(HDC context, const PaneView& view) {
     if (screen.scroll_offset())
         caption += L"   " + to_wide(translate(Text::kPaneScrolled, {std::to_string(screen.scroll_offset())}));
     RECT title_area = {title.left + scaled(6), title.top, title.right - scaled(4), title.bottom};
+    if (!view.button.empty()) {
+        PaneRect button = button_rect(pane, view.button);
+        fill_rect(context, button, kButton);
+        SetBkMode(context, TRANSPARENT);
+        RECT button_area = {button.left, button.top, button.right, button.bottom};
+        DrawTextW(context, view.button.data(), static_cast<int>(view.button.size()), &button_area,
+                  DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+        title_area.right = button.left - scaled(4);
+    }
     DrawTextW(context, caption.data(), static_cast<int>(caption.size()), &title_area,
               DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
     SetBkMode(context, OPAQUE);
 
+    if (view.input) {
+        pane.bottom = std::max(pane.top, pane.bottom - input_height());
+        draw_input(context, view, {pane.left, pane.bottom, pane.right, view.rect.bottom});
+    }
     PaneRect grid = grid_rect(pane);
     for (int row = 0; row < screen.rows(); row++)
         draw_row(context, screen, row, grid.left, grid.top + row * cell_height_);
@@ -260,7 +320,7 @@ void Renderer::draw_pane(HDC context, const PaneView& view) {
     fill_rect(context, {pane.left, grid.top, grid.left, pane.bottom}, kBackground);
     if (text_right < grid.right) fill_rect(context, {text_right, grid.top, grid.right, pane.bottom}, kBackground);
     if (text_bottom < pane.bottom) fill_rect(context, {grid.left, text_bottom, grid.right, pane.bottom}, kBackground);
-    draw_cursor(context, view, grid);
+    if (!view.input) draw_cursor(context, view, grid);
 
     fill_rect(context, scrollbar_rect(pane), kScrollTrack);
     if (screen.scrollback_size()) fill_rect(context, scrollbar_thumb(pane, screen), kScrollThumb);

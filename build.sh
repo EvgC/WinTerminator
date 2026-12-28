@@ -14,6 +14,8 @@ for source in "$vterm"/src/*.c; do
     zig cc $target -O2 -std=c99 -DNDEBUG -I$vterm/include -I$vterm/src -c "$source" -o "build/$(basename "$source" .c).o"
 done
 zig c++ $target -O2 -std=c++17 -Wall -Wextra -DNDEBUG -DUNICODE -D_UNICODE -DNOMINMAX \
-    -I$vterm/include src/*.cpp build/*.o build/app.res -s -Wl,--subsystem,windows -lgdi32 -luser32 \
+    -I$vterm/include src/*.cpp build/*.o build/app.res -s -Wl,--subsystem,windows -lgdi32 -luser32 -lsetupapi -ladvapi32 -lshell32 -lole32 \
     -o build/WinTerminator.exe
+mkdir -p build/lang
+cp lang/*.lang build/lang/
 echo "build/WinTerminator.exe"

@@ -19,6 +19,38 @@ enum class Text {
     kErrorPseudoConsole,
     kErrorStart,         // %1 = command
     kErrorDetails,       // %1 = what failed, %2 = error code, %3 = system message
+    kMenuSerial,
+    kMenuSerialLast,  // %1 = port
+    kMenuSerialSettings,
+    kMenuSerialClose,  // %1 = port
+    kSerialReconnect,
+    kSerialOffline,  // %1 = port
+    kSerialBusy,  // %1 = port
+    kSerialFailed,  // %1 = port, %2 = error code
+    kSerialConnected,  // %1 = port and speed
+    kSerialReconnecting,  // %1 = port
+    kSerialNotSent,  // %1 = port
+    kSerialNoLog,  // %1 = folder
+    kSerialNoPorts,
+    kSerialTitle,
+    kSerialPort,
+    kSerialBaud,
+    kSerialDataBits,
+    kSerialParity,
+    kSerialStopBits,
+    kSerialFlow,
+    kSerialLineEnd,
+    kSerialNone,
+    kSerialEven,
+    kSerialOdd,
+    kSerialShowTime,
+    kSerialShowSent,
+    kSerialWriteLog,
+    kSerialLogFolder,
+    kSerialBrowse,
+    kSerialOpen,
+    kSerialCancel,
+    kConfirmPaste,  // %1 = number of lines
     kCount
 };
 

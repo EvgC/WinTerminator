@@ -9,6 +9,8 @@
 
 #include "../src/language.h"
 #include "../src/layout.h"
+#include "../src/line_editor.h"
+#include "../src/serial_config.h"
 #include "../src/session.h"
 #include "../src/terminal_screen.h"
 
@@ -195,6 +197,24 @@ static void test_languages() {
     std::ifstream file("lang/template.txt", std::ios::binary);
     std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
     CHECK(text.find(english_template()) != std::string::npos);  // the template has every key
+
+    for (const char* code : {"bg", "de", "es", "fr", "he", "it", "ja", "ko", "pl", "pt", "ro", "uk", "zh"}) {
+        std::ifstream translation(std::string("lang/") + code + ".lang", std::ios::binary);
+        std::string lines((std::istreambuf_iterator<char>(translation)), std::istreambuf_iterator<char>());
+        CHECK(add_language(code, lines) && select_language(code));
+        for (Text item : {Text::kMenuCopy, Text::kMenuPaste, Text::kMenuSplitTopBottom, Text::kMenuSplitLeftRight,
+                          Text::kMenuZoom, Text::kMenuBroadcast, Text::kMenuLanguage, Text::kMenuLanguageAuto,
+                          Text::kMenuSession, Text::kMenuClose, Text::kMenuSerial, Text::kMenuSerialLast,
+                          Text::kMenuSerialSettings, Text::kMenuSerialClose, Text::kSerialReconnect}) {
+            std::string translated = translate(item, {"COM4"});
+            select_language("en");
+            CHECK(translated != translate(item, {"COM4"}));
+            select_language(code);
+        }
+        CHECK(translate(Text::kMenuSerialLast, {"COM4"}).find("COM4") != std::string::npos);
+        CHECK(translate(Text::kSerialPort) == "Port");  // not translated: English
+    }
+    select_language("en");
 }
 
 static void test_history() {
@@ -246,14 +266,17 @@ static void test_session() {
     session.maximized = true;
     session.layout = layout.serialize();
     session.active_id = 2;
-    session.panes = {{1, "e:\\Работа\\", "a\n\npane 7\nlines 3", {"dir", "pane 9"}}, {2, "", "", {}}, {5, "c:\\", "\n", {"x"}}};
+    session.panes = {{1, "e:\\Работа\\", "a\n\npane 7\nlines 3", {"dir", "pane 9"}, ""}, {2, "", "", {}, "COM4"}, {5, "c:\\", "\n", {"x"}, ""}};
     std::string text = serialize_session(session);
     SavedSession loaded;
     CHECK(parse_session(text, loaded));
     CHECK(loaded.left == -100 && loaded.maximized && loaded.active_id == 2 && loaded.layout == session.layout);
     CHECK(loaded.panes.size() == 3 && loaded.panes[0].history == session.panes[0].history);
     CHECK(loaded.panes[0].directory == session.panes[0].directory && loaded.panes[1].history.empty());
-    CHECK(serialize_session(loaded) == text);
+    CHECK(serialize_session(loaded) == text && loaded.panes[1].serial_port == "COM4");
+    CHECK(parse_session("WinTerminator session 2\ncommand cmd.exe\nwindow 0 0 1 1\nmaximized 0\nlayout P 1\nactive 1\n"
+                        "panes 1\npane 1\ndirectory \nlines 0\ncommands 1\ndir\n", loaded));
+    CHECK(loaded.panes[0].commands.size() == 1 && loaded.panes[0].serial_port.empty());  // file of 1.5
     for (size_t size = 0; size < text.size(); size++) CHECK(!parse_session(text.substr(0, size), loaded));  // cut file
 }
 
@@ -321,6 +344,81 @@ static void test_directory_candidates() {
     CHECK(directory_candidates("").empty() && directory_candidates("Command Prompt").empty() && directory_candidates("c:").empty());
 }
 
+static void test_line_editor() {
+    LineEditor editor;
+    editor.insert(U"сttus");
+    editor.home(); editor.right(); editor.right();
+    editor.insert(U'a');
+    CHECK(code_points_to_utf8(editor.text()) == "сtatus" && editor.cursor() == 3);
+    editor.left(); editor.left(); editor.backspace(); editor.insert(U's');
+    CHECK(code_points_to_utf8(editor.text()) == "status");
+    CHECK(editor.take() == "status" && editor.empty() && editor.cursor() == 0);
+    editor.insert(U"reset"); editor.take();
+    editor.insert(U"dra");
+    editor.previous(); CHECK(editor.text() == U"reset");
+    editor.previous(); CHECK(editor.text() == U"status");
+    editor.previous(); CHECK(editor.text() == U"status");
+    editor.next(); editor.next(); CHECK(editor.text() == U"dra");  // the unfinished line comes back
+    editor.next(); CHECK(editor.text() == U"dra");
+    editor.end(); editor.erase(); editor.right(); CHECK(editor.text() == U"dra");
+    editor.home(); editor.backspace(); editor.left(); editor.erase(); CHECK(editor.text() == U"ra");
+    CHECK(LineEditor().take().empty());
+    std::string mixed = "aя漢😀";
+    CHECK(code_points_to_utf8(utf8_to_code_points(mixed)) == mixed);
+    CHECK(utf8_to_code_points("\xFF" "a\xD0").size() == 3);  // damaged UTF-8 does not break anything
+    CHECK(split_lines(U"one\r\ntwo\n\nthree\r\n\n").size() == 4);
+    CHECK(split_lines(U"one\n") == std::vector<std::u32string>{U"one"});
+    CHECK(split_lines(U"a\tb\x1b[31m") == std::vector<std::u32string>{U"a b[31m"});
+    CHECK(split_lines(U"").empty() && split_lines(U"\n\n").empty());
+}
+
+static void test_serial() {
+    CHECK(is_port_name("COM4") && is_port_name("COM12") && !is_port_name("COM") && !is_port_name("COM0"));
+    CHECK(!is_port_name("LPT1") && !is_port_name("COM4\\x") && !is_port_name("../COM4"));
+    SerialConfig config;
+    config.port = "COM4";
+    CHECK(describe(config) == "COM4 115200" && line_end_bytes(config.line_end) == "\r\n");
+    config.data_bits = 7; config.parity = 'E';
+    CHECK(describe(config) == "COM4 115200 7E1");
+
+    std::string folder = "d:\\Логи 100%\\'a' ";
+    CHECK(unescape_value(escape_value(folder)) == folder);
+    CHECK(escape_value("d:\\a b") == "d:\\a%20b" && unescape_value("50%") == "50%" && unescape_value("%zz%4") == "%zz%4");
+    CHECK(is_full_path("d:\\logs") && is_full_path("\\\\server\\logs") && !is_full_path("logs") && !is_full_path("d:logs"));
+    CHECK(!is_full_path("") && !is_full_path("\\logs"));
+
+    SerialFormatter formatter(true);
+    SerialFormatter::Text text;
+    formatter.add_bytes("one\r", "D", "T1", text);  // CR and LF in different chunks
+    formatter.add_bytes("\ntw", "D", "T2", text);
+    formatter.add_bytes("o\n\nthree", "D", "T3", text);
+    CHECK(text.screen == "T1  one\r\nT2  two\r\n\r\nT3  three");
+    CHECK(text.log == "D T1  one\r\nD T2  two\r\n\r\nD T3  three");
+    text = {};
+    formatter.add_note("> status", "D", "T4", text);  // breaks an unfinished line
+    formatter.add_note("--- lost ---", "D", "T5", text);
+    CHECK(text.screen == "\r\nT4  > status\r\nT5  --- lost ---\r\n");
+    CHECK(text.log == "\r\nD T4  > status\r\nD T5  --- lost ---\r\n");
+    text = {};
+    formatter.add_bytes("\x1b[31mred\x1b[0m\r\n", "D", "T6", text);
+    CHECK(text.log == "D T6  red\r\n" && text.screen == "T6  \x1b[31mred\x1b[0m\r\n");
+    text = {};
+    formatter.add_bytes("10%\r20%\r\n", "D", "T7", text);  // progress on one line
+    CHECK(text.screen == "T7  10%\rT7  20%\r\n" && text.log == "D T7  10%\r\nD T7  20%\r\n");
+    SerialFormatter plain(false);
+    text = {};
+    plain.add_bytes("a\n", "D", "T", text);
+    CHECK(text.screen == "a\r\n" && text.log == "D T  a\r\n");
+
+    Layout layout;
+    layout.set_root(1);
+    layout.arrange({0, 0, 804, 604});
+    layout.split(1, SplitKind::kLeftRight, 2);
+    PaneRect place = layout.rect_of(2);
+    layout.replace_id(2, 7);
+    CHECK(layout.rect_of(7).left == place.left && layout.pane_ids() == std::vector<int>({1, 7}));
+}
+
 int main() {
     test_cyrillic_and_split_utf8();
     test_scrollback();
@@ -336,6 +434,8 @@ int main() {
     test_session();
     test_directory_candidates();
     test_commands();
+    test_line_editor();
+    test_serial();
     std::printf("checks=%d failures=%d\n", checks, failures);
     return failures != 0;
 }
