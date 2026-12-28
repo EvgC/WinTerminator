@@ -6,7 +6,7 @@ A terminal for Windows that splits one window into panes, inspired by Linux Term
 
 Requires 64-bit Windows 10 version 1809 or newer. Tested on Windows 10 22H2.
 
-![WinTerminator with three panes](docs/screenshot.png)
+![WinTerminator: two cmd panes and a COM port](docs/screenshot.png)
 
 ## Download
 
